@@ -26,7 +26,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY migrations ./migrations
 COPY shared ./shared
