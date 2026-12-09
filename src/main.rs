@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let config = Config::from_env()?;
+    let config = Config::from_env().map_err(|error| error.to_string())?;
     let database = Database::connect(&config.database_url).await?;
     let webauthn = webauthn::WebauthnService::new(
         &config.webauthn_rp_id,
@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         anonymous_request_limiter: security::AnonymousRequestLimiter::default(),
     });
 
-    let address: SocketAddr = config.bind_address.parse()?;
+    let address = config.bind_address;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(%address, issuer = %config.public_origin, "identity provider listening");
     axum::serve(

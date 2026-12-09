@@ -1,6 +1,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use std::{net::IpAddr, sync::LazyLock};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::LazyLock,
+};
 use url::Url;
 
 #[derive(Clone, Debug)]
@@ -9,7 +12,7 @@ pub struct Config {
     pub webauthn_rp_id: String,
     pub allow_multiple_passkeys_per_authenticator: bool,
     pub database_url: String,
-    pub bind_address: String,
+    pub bind_address: SocketAddr,
     pub master_key: Option<[u8; 32]>,
     pub bootstrap_token: Option<String>,
     pub trusted_proxy_addresses: Vec<IpAddr>,
@@ -123,7 +126,9 @@ impl Config {
             webauthn_rp_id,
             allow_multiple_passkeys_per_authenticator: true,
             database_url,
-            bind_address,
+            bind_address: bind_address
+                .parse()
+                .map_err(|_| ConfigError::InvalidBindAddress)?,
             master_key: None,
             bootstrap_token: None,
             trusted_proxy_addresses: Vec::new(),
@@ -234,6 +239,8 @@ pub enum ConfigError {
         "PUBLIC_ORIGIN must use HTTPS (except on localhost) and may have only a clean path prefix"
     )]
     InvalidOrigin,
+    #[error("BIND_ADDRESS must be an IP address with a port, for example 127.0.0.1:3000")]
+    InvalidBindAddress,
     #[error("IDENTITY_MASTER_KEY must be base64 encoding of exactly 32 random bytes")]
     InvalidMasterKey,
     #[error("TRUSTED_PROXY_ADDRESSES must be a comma-separated list of IP addresses")]
@@ -249,6 +256,16 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_a_bind_address_without_a_port_during_configuration() {
+        let config = Config::new(
+            "http://localhost",
+            "sqlite::memory:".into(),
+            "127.0.0.1".into(),
+        );
+        assert!(config.is_err_and(|error| error.to_string().contains("BIND_ADDRESS")));
+    }
 
     #[test]
     fn accepts_https_origin_and_normalizes_trailing_slash() {

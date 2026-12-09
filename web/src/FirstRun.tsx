@@ -159,8 +159,12 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
     setBusy(true);
     setError("");
     try {
-      await api("/api/bootstrap", { method: "POST", body: json({ token: bootstrapToken }) });
+      const { resumed } = await api<{ resumed: boolean }>("/api/bootstrap", { method: "POST", body: json({ token: bootstrapToken }) });
       setBootstrapToken("");
+      if (resumed) {
+        window.location.reload();
+        return;
+      }
       setSetupSession(true);
       setStep("profile");
     } catch (cause) {

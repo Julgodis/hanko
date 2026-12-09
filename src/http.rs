@@ -582,7 +582,8 @@ async fn bootstrap(
             tracing::error!(%error, "failed to create initial administrator");
             ApiError::internal()
         })?;
-    let user_id = if inserted.rows_affected() == 1 {
+    let resumed = inserted.rows_affected() == 0;
+    let user_id = if !resumed {
         user_id
     } else {
         let user_id: String = sqlx::query_scalar(PENDING_BOOTSTRAP_USER)
@@ -611,7 +612,9 @@ async fn bootstrap(
         .commit()
         .await
         .map_err(|_| ApiError::internal())?;
-    let mut response = Json(serde_json::json!({ "ok": true, "setup_only": true })).into_response();
+    let mut response =
+        Json(serde_json::json!({ "ok": true, "setup_only": true, "resumed": resumed }))
+            .into_response();
     set_session_cookies(&mut response, &session, &state.config);
     Ok(response)
 }
@@ -2390,6 +2393,7 @@ mod tests {
         let body = serde_json::json!({"token":"bootstrap-secret"});
         let first = browser_request(&app, "POST", "/api/bootstrap", "", body.clone()).await;
         let old_cookies = response_cookies(&first);
+        assert_eq!(response_json(first).await["resumed"], false);
         let user_id: String = sqlx::query_scalar("SELECT id FROM users")
             .fetch_one(&database.pool)
             .await
@@ -2411,6 +2415,7 @@ mod tests {
         let resumed = browser_request(&app, "POST", "/api/bootstrap", "", body.clone()).await;
         assert_eq!(resumed.status(), StatusCode::OK);
         let cookies = response_cookies(&resumed);
+        assert_eq!(response_json(resumed).await["resumed"], true);
         assert_ne!(old_cookies, cookies);
         assert_eq!(
             sqlx::query_scalar::<_, String>("SELECT id FROM users")
