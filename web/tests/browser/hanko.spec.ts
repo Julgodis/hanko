@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { generateHankoPalette } from "../../src/components/generateHankoPath";
 import { mockApi } from "./fixtures";
 
 test("the saved confirmation follows the color and pattern that were submitted", async ({ page }) => {
@@ -26,4 +27,78 @@ test("the saved confirmation follows the color and pattern that were submitted",
   pendingSave.resolve();
   await expect(save).toBeEnabled();
   await expect(confirmation).toBeHidden();
+});
+
+test("keyboard navigation enters the checked color, wraps, and leaves in one tab", async ({ page }) => {
+  await mockApi(page);
+  await page.goto("/account/profile");
+  const group = page.getByRole("radiogroup", { name: "Generated Hanko colors" });
+  const radio = (name: string) => group.getByRole("radio", { name, exact: true });
+  const random = page.getByRole("button", { name: "Random color" });
+  await random.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(radio("Hanko original")).toBeFocused();
+
+  for (const [key, name] of [
+    ["ArrowLeft", "Blend 4"], ["ArrowDown", "Hanko original"],
+    ["ArrowRight", "Ink 1"], ["ArrowUp", "Hanko original"],
+  ]) {
+    await page.keyboard.press(key);
+    await expect(radio(name)).toBeFocused();
+    await expect(radio(name)).toBeChecked();
+    await expect(group.getByRole("radio", { checked: true })).toHaveCount(1);
+  }
+  await radio("Ink 2").click();
+  await expect(radio("Ink 2")).toBeChecked();
+  await page.keyboard.press("Tab");
+  await expect(random).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(radio("Ink 2")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(group.locator(":focus")).toHaveCount(0);
+  await page.keyboard.press("Tab");
+  await expect(radio("Ink 2")).toBeFocused();
+});
+
+test("random color saves the selected paint and restores the current swatch", async ({ page }) => {
+  await mockApi(page);
+  let style = { color: "#123456", seed: "account-palette" };
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    authenticated: true, is_admin: false, setup_only: false, hanko_color: style.color, hanko_seed: style.seed,
+  } }));
+  await page.route("**/api/account/hanko", route => {
+    style = route.request().postDataJSON();
+    return route.fulfill({ json: style });
+  });
+  await page.goto("/account/profile");
+  const group = page.getByRole("radiogroup", { name: "Generated Hanko colors" });
+  const checked = group.getByRole("radio", { checked: true });
+  const random = page.getByRole("button", { name: "Random color" });
+  await expect(checked).toHaveAccessibleName("Current");
+  // Pin the random palette and choice so the saved color is always outside the account palette.
+  await page.evaluate(() => {
+    Object.defineProperty(crypto, "getRandomValues", {
+      value: (values: Uint8Array | Uint32Array) => values.fill(4),
+    });
+  });
+  await random.click();
+  await expect(random).toBeFocused();
+  await expect(checked).toHaveAccessibleName("Blend 1");
+  await page.keyboard.press("Shift+Tab");
+  await expect(checked).toBeFocused();
+  const paint = await checked.locator("span").evaluate(el => el.style.background);
+  await page.getByRole("button", { name: "Save your Hanko" }).click();
+  await expect(page.getByText("Your personal hanko is saved.")).toBeVisible();
+  expect(style.seed).toBe("account-palette");
+  expect(style.color).toBe(generateHankoPalette("04".repeat(16)).find(variant => variant.name === "Blend 1")?.color);
+
+  await page.reload();
+  await expect(checked).toHaveAccessibleName("Current");
+  expect(await checked.locator("span").evaluate(el => el.style.background)).toBe(paint);
+  await random.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(checked).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(checked).toHaveAccessibleName("Hanko original");
+  await expect(checked).toBeFocused();
 });
