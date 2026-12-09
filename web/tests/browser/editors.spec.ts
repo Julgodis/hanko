@@ -94,3 +94,25 @@ test("removing an email recipient restores the invite's chosen user limit", asyn
   await page.getByRole("button", { name: "Back to users" }).click();
   await expect(page).toHaveURL(/\/admin\/clients\/users$/);
 });
+
+test("removing a client scope keeps affected claim mappings visible for correction", async ({ page }) => {
+  await mockApi(page);
+  const claim = { claim_name: "department", user_attribute_path: "/department", required_scope: "profile" };
+  await page.route("**/api/admin/clients", route => route.fulfill({ json: [
+    { ...client, scopes: ["openid", "profile"], claims: [claim] },
+  ] }));
+  await page.goto("/admin/clients/clients/one/edit");
+  const requiredScope = page.getByLabel("Required scope");
+  await expect(requiredScope).toHaveValue("profile");
+  await page.getByRole("checkbox", { name: /^profile/ }).uncheck();
+  await expect(requiredScope).toHaveValue("profile");
+  const save = page.getByRole("button", { name: "Save changes" });
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("department");
+  await requiredScope.selectOption("openid");
+  const saved = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/clients/one"));
+  await save.click();
+  expect((await saved).postDataJSON()).toMatchObject({
+    scopes: ["openid"], claims: [{ ...claim, required_scope: "openid" }],
+  });
+});
