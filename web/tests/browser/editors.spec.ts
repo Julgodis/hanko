@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { mockApi } from "./fixtures";
+import { mockApi, users } from "./fixtures";
 
 const client = {
   client_id: "one", name: "First client", client_type: "public", token_endpoint_auth_method: "none",
@@ -23,6 +23,21 @@ test("client drafts reset when leaving an editor and creation submits its own da
   expect((await saved).postDataJSON()).toMatchObject({ name: "New client", redirect_uris: ["https://new.example/callback"] });
   await expect(page.getByRole("heading", { name: "Client created" })).toBeVisible();
   await expect(page.locator('input[value="shown-once"]')).toBeVisible();
+});
+
+test("group member search matches canonically equivalent display names", async ({ page }) => {
+  await mockApi(page);
+  const members = [{ ...users[0], display_name: "A\u030Asa Lind" }, { ...users[1], display_name: "René" }];
+  await page.route("**/api/admin/groups", route => route.fulfill({ json: [{ id: "team", name: "team", display_name: "Team", member_count: 0, claims: [] }] }));
+  await page.route("**/api/admin/users", route => route.fulfill({ json: members }));
+  await page.goto("/admin/clients/groups/team/edit");
+  const rows = page.locator(".group-member-table tbody tr");
+  await expect(rows).toHaveCount(2);
+  const search = page.getByRole("searchbox", { name: "Search users" });
+  await search.fill("åsa");
+  await expect(rows).toHaveText([/alice/]);
+  await search.fill("Rene\u0301");
+  await expect(rows).toHaveText([/bob/]);
 });
 
 test("group membership drafts survive a visit to a member's claim editor", async ({ page }) => {
