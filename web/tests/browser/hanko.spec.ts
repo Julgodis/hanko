@@ -102,3 +102,44 @@ test("random color saves the selected paint and restores the current swatch", as
   await expect(checked).toHaveAccessibleName("Hanko original");
   await expect(checked).toBeFocused();
 });
+
+test("reduced-motion previews show the complete seal as soon as the gallery opens", async ({ page }) => {
+  await mockApi(page);
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    authenticated: true, is_admin: false, setup_only: false, hanko_seed: "gallery", hanko_color: "#ab3728",
+  } }));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/account/profile");
+  const open = page.getByRole("button", { name: "Preview states" });
+  const image = (label: string) => page.getByRole("img", { name: label + " Hanko preview", exact: true });
+  const outline = image("Preparing").locator(".hanko-outline");
+
+  async function checkStaticGallery() {
+    for (const label of ["Ready", "Preparing", "Authenticating", "Accepted", "Not accepted"]) {
+      const seal = image(label);
+      await expect(seal).toBeVisible();
+      const glyph = seal.locator(".hanko-generated-glyph");
+      await expect(glyph).toBeVisible();
+      await expect(glyph).not.toHaveCSS("stroke", "none");
+      await expect(seal.locator(".hanko-splatter")).toHaveCSS("opacity", "0");
+      await expect(seal.locator(".hanko-impact")).toHaveCSS("opacity", "0");
+      expect(await seal.evaluate(el => el.getAnimations({ subtree: true }).length)).toBe(0);
+    }
+    await expect(outline).toHaveCSS("stroke-dashoffset", "0px");
+  }
+
+  await open.click();
+  await checkStaticGallery();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await expect(outline).toHaveCSS("animation-name", "hanko-draw");
+  await expect(image("Authenticating")).toHaveCSS("animation-iteration-count", "infinite");
+  await expect(image("Accepted")).toHaveCSS("animation-name", "hanko-impact");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await checkStaticGallery();
+  await page.getByRole("radio", { name: "Blend 1", exact: true }).click();
+  await checkStaticGallery();
+  await page.getByRole("button", { name: "Random pattern" }).click();
+  await expect(image("Ready")).toHaveCount(0);
+  await open.click();
+  await checkStaticGallery();
+});

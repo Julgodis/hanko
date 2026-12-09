@@ -1200,6 +1200,9 @@ html[data-private-info="visible"] .private-value:not([data-private-hidden="true"
     transition-duration: .01ms !important;
   }
 
+  .seal-animation-card .hanko-wrap,
+  .seal-animation-card .hanko-wrap * { animation: none !important; }
+
   .phase-success .hanko-seal { animation-name: stamp-fade; animation-duration: .18s !important; }
   .phase-success .seal-impression, .phase-success .ink-particle { display: none; }
 }
