@@ -127,8 +127,8 @@ export function UserEditor({ editingUser, closeUserEditor, onDeleted }: {
                     {userGroups.length === 0 ? <p className="admin-hint">No groups exist. This claim applies to all users.</p> : <>
                       <p className="admin-hint">Select groups to restrict this claim. Leave all unchecked to include it for every user.</p>
                       <div className="admin-choice-grid">{userGroups.map((group) => <label className="admin-check admin-check-compact" key={group.id}>
-                        <input type="checkbox" checked={claim.included_groups.includes(group.id)} onChange={() => toggleUserClaimGroup(index, group.id)} />
-                        <span><strong>{group.display_name}</strong><small>{group.name}</small></span>
+                        <input type="checkbox" aria-label={`${group.display_name} ${group.name}`} checked={claim.included_groups.includes(group.id)} onChange={() => toggleUserClaimGroup(index, group.id)} />
+                        <span><strong><PrivateValue>{group.display_name}</PrivateValue></strong><small><PrivateValue>{group.name}</PrivateValue></small></span>
                       </label>)}</div>
                     </>}
                   </fieldset>
