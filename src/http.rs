@@ -360,11 +360,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/logout", post(logout))
         .route_service("/", get_service(ServeFile::new("web/dist/index.html")))
-        .route_service(
+        .nest_service(
             "/admin/clients",
             get_service(ServeFile::new("web/dist/index.html")),
         )
-        .route_service(
+        .nest_service(
             "/account",
             get_service(ServeFile::new("web/dist/index.html")),
         )
@@ -2172,6 +2172,46 @@ mod tests {
             document["id_token_signing_alg_values_supported"][0],
             "ES256"
         );
+    }
+
+    #[tokio::test]
+    async fn base_path_serves_nested_ui_pages_and_assets() {
+        let config = Config::new(
+            "https://login.example/hanko",
+            "sqlite::memory:".into(),
+            "127.0.0.1:0".into(),
+        )
+        .unwrap();
+        let app = test_app(config).await;
+
+        for prefix in ["/hanko", ""] {
+            for (path, status, content_type) in [
+                ("/account/profile", StatusCode::OK, "text/html"),
+                ("/admin/clients/groups/new", StatusCode::OK, "text/html"),
+                ("/hanko.svg", StatusCode::OK, "image/svg+xml"),
+                ("/assets/missing.js", StatusCode::NOT_FOUND, "text/html"),
+            ] {
+                let uri = format!("{prefix}{path}");
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&uri)
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{uri}");
+                assert!(
+                    response.headers()[header::CONTENT_TYPE]
+                        .to_str()
+                        .unwrap()
+                        .starts_with(content_type),
+                    "{uri}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
