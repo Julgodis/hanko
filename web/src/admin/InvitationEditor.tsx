@@ -7,7 +7,7 @@ import type { Group, CreatedInvitation } from "../lib/apiTypes";
 const EXPIRY_UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 60 * 60, days: 24 * 60 * 60, years: 365 * 24 * 60 * 60 } as const;
 type ExpiryUnit = keyof typeof EXPIRY_UNIT_SECONDS;
 function invitationEmailHref(invitation: CreatedInvitation) {
-  const subject = `Your Hanko invite: ${invitation.label}`;
+  const subject = "Your Hanko invite";
   const expiry = new Date(invitation.expires_at * 1000).toLocaleString();
   const body = `You have been invited to set up a Hanko account.\n\nUse this link before ${expiry}:\n${invitation.enrollment_url}`;
   return `mailto:${encodeURIComponent(invitation.email ?? "")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
