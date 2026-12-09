@@ -24,6 +24,8 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
   const [groupDisplayName, setGroupDisplayName] = useState(group?.display_name ?? "");
   const [groupClaims, setGroupClaims] = useState<GroupClaimDraft[]>(() => group?.claims?.map(claim => ({ ...claim, claim_value: JSON.stringify(claim.claim_value) })) ?? []);
   const [groupMemberSelection, setGroupMemberSelection] = useState<string[]>([]);
+  const [savedMemberIds, setSavedMemberIds] = useState<string[]>([]);
+  const memberChangesDialog = useRef<HTMLDialogElement>(null);
   const [groupMemberSearch, setGroupMemberSearch] = useState("");
   const [groupMembersLoading, setGroupMembersLoading] = useState(false);
   const [groupMembersBusy, setGroupMembersBusy] = useState(false);
@@ -38,10 +40,12 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
     void api<AdminUser[]>("/api/admin/users").then(userList => {
       if (!active) return;
       setUsers(userList);
+      const memberIds = userList.filter(user => user.groups.includes(group!.name)).map(user => user.id);
+      setSavedMemberIds(memberIds);
       if (initializedMembers.current) {
         setGroupMemberSelection(current => current.filter(id => userList.some(user => user.id === id)));
       } else {
-        setGroupMemberSelection(userList.filter(user => user.groups.includes(group!.name)).map(user => user.id));
+        setGroupMemberSelection(memberIds);
         initializedMembers.current = true;
       }
       setGroupMembersReady(true);
@@ -50,6 +54,9 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
     }).finally(() => { if (active) setGroupMembersLoading(false); });
     return () => { active = false; };
   }, [editingGroupId, usersRevision]);
+  const selectedIds = new Set(groupMemberSelection);
+  const savedIds = new Set(savedMemberIds);
+  const pendingMembers = users.filter(user => selectedIds.has(user.id) !== savedIds.has(user.id));
   const normalizedGroupMemberSearch = memberSearchText(groupMemberSearch.trim());
   const filteredGroupMembers = users.filter(user => [user.display_name, user.username, user.email ?? "", user.invitation_label ?? ""]
     .some(value => memberSearchText(value).includes(normalizedGroupMemberSearch)));
@@ -78,6 +85,7 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
         method: "PUT",
         body: json({ users: groupMemberSelection }),
       });
+      setSavedMemberIds(groupMemberSelection);
       const [userList, groupList] = await Promise.all([
         api<AdminUser[]>("/api/admin/users"),
         api<Group[]>("/api/admin/groups"),
@@ -92,8 +100,7 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
       setGroupMembersBusy(false);
     }
   }
-  async function createGroup(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function saveGroup(discardMemberChanges = false) {
     setAdminActionMessage("");
     let claimMappings: { claim_name: string; claim_value: unknown; required_scope: Scope }[];
     try {
@@ -110,6 +117,11 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
       return;
     }
 
+    if (pendingMembers.length && !discardMemberChanges) {
+      memberChangesDialog.current?.showModal();
+      return;
+    }
+    memberChangesDialog.current?.close();
     setAdminActionBusy(true);
     try {
       await api(editingGroupId ? `/api/admin/groups/${encodeURIComponent(editingGroupId)}` : "/api/admin/groups", {
@@ -126,7 +138,7 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
     }
   }
   return <section className="group-edit-page">
-            <form className="client-form admin-create-form user-create-page" onSubmit={createGroup}>
+            <form className="client-form admin-create-form user-create-page" onSubmit={event => { event.preventDefault(); void saveGroup(); }}>
               <label className="admin-field"><span>Group name</span><input autoComplete="off" maxLength={80} value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="media-users" required disabled={Boolean(editingGroupId)} /></label>
               <label className="admin-field"><span>Display name</span><input maxLength={120} value={groupDisplayName} onChange={(event) => setGroupDisplayName(event.target.value)} placeholder="Media users" required /></label>
               <fieldset className="admin-options admin-claims">
@@ -141,9 +153,20 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
                 <button className="add-claim" type="button" onClick={() => setGroupClaims((current) => [...current, { claim_name: "", claim_value: "", required_scope: "groups" }])}><Plus aria-hidden="true" /> Add group claim</button>
               </fieldset>
               {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
-              <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || !groupName.trim() || !groupDisplayName.trim()}>{adminActionBusy ? "Saving…" : editingGroupId ? "Save group" : "Create group"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeGroupForm}>Cancel</button></div>
+              <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || groupMembersBusy || !groupName.trim() || !groupDisplayName.trim()}>{adminActionBusy ? "Saving…" : editingGroupId ? "Save group" : "Create group"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeGroupForm}>Cancel</button></div>
             </form>
             {editingGroupId && <section className="group-members-panel" aria-labelledby="group-members-heading">
+              <dialog ref={memberChangesDialog} className="group-member-confirmation" aria-labelledby="member-changes-title">
+                <h2 id="member-changes-title">Unsaved member changes</h2>
+                <p>Saving the group now will discard these membership changes.</p>
+                <ul>{pendingMembers.map(user => <li key={user.id}>
+                  {selectedIds.has(user.id) ? "Add" : "Remove"} <PrivateValue>{user.display_name || user.username}</PrivateValue>
+                </li>)}</ul>
+                <div className="client-form-actions">
+                  <button className="primary-action client-submit" type="button" autoFocus onClick={() => memberChangesDialog.current?.close()}>Keep editing</button>
+                  <button className="client-list-action" type="button" onClick={() => void saveGroup(true)}>Save group only</button>
+                </div>
+              </dialog>
               <div className="group-members-toolbar">
                 <div>
                   <h2 id="group-members-heading">Members <span>{groupMemberSelection.length}</span></h2>
@@ -156,17 +179,17 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
               {groupMembersLoading ? <p className="admin-hint">Loading users…</p> : users.length === 0 ? <p className="admin-hint">No user accounts are available.</p> : filteredGroupMembers.length === 0 ? <p className="admin-hint">No users match “{groupMemberSearch.trim()}”.</p> : <div className="admin-table-scroll group-member-table-scroll"><table className="admin-table group-member-table">
                 <thead><tr><th scope="col">Member</th><th scope="col">User</th><th scope="col">Username</th><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Claims</th></tr></thead>
                 <tbody>{filteredGroupMembers.map((user) => <tr key={user.id}>
-                  <td><label className="group-member-toggle"><input type="checkbox" aria-label={`Toggle ${user.display_name || user.username} in ${groupDisplayName}`} checked={groupMemberSelection.includes(user.id)} onChange={() => toggleGroupMember(user.id)} disabled={groupMembersBusy} /></label></td>
+                  <td><label className="group-member-toggle"><input type="checkbox" aria-label={`Toggle ${user.display_name || user.username} in ${groupDisplayName}`} checked={selectedIds.has(user.id)} onChange={() => toggleGroupMember(user.id)} disabled={adminActionBusy || groupMembersBusy} /></label></td>
                   <td><strong><PrivateValue>{user.display_name || user.username}</PrivateValue></strong>{user.invitation_label && <small><PrivateValue>{user.invitation_label}</PrivateValue></small>}</td>
                   <td><code className="table-id"><PrivateValue>{user.username}</PrivateValue></code></td>
                   <td>{user.email ? <PrivateValue>{user.email}</PrivateValue> : <span className="table-muted">—</span>}</td>
                   <td><span className={`client-status${user.disabled ? " disabled" : ""}`}>{user.disabled ? "Disabled" : user.is_admin ? "Administrator" : "Active"}</span></td>
-                  <td><button className="client-list-action membership-action" type="button" onClick={() => void openEditUser(user, true)} disabled={groupMembersBusy}><Pencil aria-hidden="true" />Edit claims</button></td>
+                  <td><button className="client-list-action membership-action" type="button" onClick={() => void openEditUser(user, true)} disabled={adminActionBusy || groupMembersBusy}><Pencil aria-hidden="true" />Edit claims</button></td>
                 </tr>)}</tbody>
               </table></div>}
               <form className="group-members-actions" onSubmit={saveGroupMembers}>
                 <p className="admin-hint">{groupMemberSelection.length} {groupMemberSelection.length === 1 ? "user is" : "users are"} selected. Per-user claims can override claims set above.</p>
-                <button className="primary-action client-submit" type="submit" disabled={groupMembersBusy || groupMembersLoading || !groupMembersReady}>{groupMembersBusy ? "Saving members…" : "Save members"}</button>
+                <button className="primary-action client-submit" type="submit" disabled={adminActionBusy || groupMembersBusy || groupMembersLoading || !groupMembersReady}>{groupMembersBusy ? "Saving members…" : "Save members"}</button>
               </form>
             </section>}
           </section>;

@@ -972,6 +972,11 @@ html[data-private-info="visible"] .private-value:not([data-private-hidden="true"
 .membership-action svg { width: 13px; height: 13px; }
 .group-edit-page { display: grid; gap: 34px; }
 .group-edit-page > .client-form { max-width: 780px; }
+.group-member-confirmation { margin: auto; width: min(28rem, calc(100% - 2rem)); max-height: 85vh; padding: 22px; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper-raised); color: var(--ink); }
+.group-member-confirmation::backdrop { background: rgb(33 31 27 / 45%); }
+.group-member-confirmation h2 { font-size: 20px; font-weight: 570; }
+.group-member-confirmation p, .group-member-confirmation ul { margin-block: 12px; }
+.group-member-confirmation li { overflow-wrap: anywhere; }
 .group-members-panel { display: grid; gap: 14px; }
 .group-members-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 350px); align-items: end; gap: 20px; }
 .group-members-toolbar h2 { margin: 0; color: var(--ink); font-size: 20px; font-weight: 570; }
