@@ -6,6 +6,10 @@ import { api, json, errorMessage, logUiIssue } from "../lib/utils";
 import type { Group, AdminUser } from "../lib/apiTypes";
 type GroupClaimDraft = { claim_name: string; claim_value: string; required_scope: Scope };
 
+function memberSearchText(value: string) {
+  return value.normalize("NFC").toLocaleLowerCase();
+}
+
 export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onMembersSaved, openEditUser }: {
   group: Group | null; usersRevision: number; closeGroupForm: () => void;
   onSaved: () => Promise<void>; onMembersSaved: (groups: Group[]) => void;
@@ -46,9 +50,9 @@ export function GroupEditor({ group, usersRevision, closeGroupForm, onSaved, onM
     }).finally(() => { if (active) setGroupMembersLoading(false); });
     return () => { active = false; };
   }, [editingGroupId, usersRevision]);
-  const normalizedGroupMemberSearch = groupMemberSearch.trim().toLocaleLowerCase();
+  const normalizedGroupMemberSearch = memberSearchText(groupMemberSearch.trim());
   const filteredGroupMembers = users.filter(user => [user.display_name, user.username, user.email ?? "", user.invitation_label ?? ""]
-    .some(value => value.toLocaleLowerCase().includes(normalizedGroupMemberSearch)));
+    .some(value => memberSearchText(value).includes(normalizedGroupMemberSearch)));
   function updateGroupClaim(index: number, key: keyof GroupClaimDraft, value: string) {
     setGroupClaims((current) => current.map((claim, claimIndex) =>
       claimIndex !== index

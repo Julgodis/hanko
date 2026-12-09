@@ -265,6 +265,7 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
         method: "PUT",
         body: json(buildProfilePayload(profileDraft, requiredUserClaims)),
       });
+      diagnosticStage = "save_hanko";
       await api("/api/account/hanko", {
         method: "PUT",
         body: json({ color: hankoColor, seed: hankoSeed }),

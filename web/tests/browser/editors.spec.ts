@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { mockApi } from "./fixtures";
+import { mockApi, users } from "./fixtures";
 
 const client = {
   client_id: "one", name: "First client", client_type: "public", token_endpoint_auth_method: "none",
@@ -23,6 +23,21 @@ test("client drafts reset when leaving an editor and creation submits its own da
   expect((await saved).postDataJSON()).toMatchObject({ name: "New client", redirect_uris: ["https://new.example/callback"] });
   await expect(page.getByRole("heading", { name: "Client created" })).toBeVisible();
   await expect(page.locator('input[value="shown-once"]')).toBeVisible();
+});
+
+test("group member search matches canonically equivalent display names", async ({ page }) => {
+  await mockApi(page);
+  const members = [{ ...users[0], display_name: "A\u030Asa Lind" }, { ...users[1], display_name: "René" }];
+  await page.route("**/api/admin/groups", route => route.fulfill({ json: [{ id: "team", name: "team", display_name: "Team", member_count: 0, claims: [] }] }));
+  await page.route("**/api/admin/users", route => route.fulfill({ json: members }));
+  await page.goto("/admin/clients/groups/team/edit");
+  const rows = page.locator(".group-member-table tbody tr");
+  await expect(rows).toHaveCount(2);
+  const search = page.getByRole("searchbox", { name: "Search users" });
+  await search.fill("åsa");
+  await expect(rows).toHaveText([/alice/]);
+  await search.fill("Rene\u0301");
+  await expect(rows).toHaveText([/bob/]);
 });
 
 test("group membership drafts survive a visit to a member's claim editor", async ({ page }) => {
@@ -50,4 +65,54 @@ test("invitation creation shows the returned link and can start a fresh draft", 
   await expect(page.locator('input[value="https://id.example/?enroll=one"]')).toBeVisible();
   await page.getByRole("button", { name: "Create another invite" }).click();
   await expect(page.getByLabel("Admin-only user label", { exact: false })).toBeEmpty();
+});
+
+test("removing an email recipient restores the invite's chosen user limit", async ({ page }) => {
+  await mockApi(page);
+  await page.goto("/admin/clients/users");
+  await page.getByRole("button", { name: "Create an invite" }).click();
+  await page.getByLabel("Admin-only user label").fill("Workshop");
+  const limit = page.getByLabel("User limit");
+  const recipient = page.getByLabel("Email recipient");
+  await limit.fill("12");
+  await recipient.fill("organizer@example.com");
+  await expect(limit).toBeDisabled();
+  await expect(limit).toHaveValue("1");
+  await recipient.clear();
+  await expect(limit).toBeEnabled();
+  await expect(limit).toHaveValue("12");
+
+  await page.route("**/api/admin/invitations", route => route.fulfill({
+    json: route.request().method() === "POST"
+      ? { id: "invite", enrollment_url: "https://id.example/?enroll=workshop", expires_at: 2000000000 }
+      : [],
+  }));
+  const posted = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/api/admin/invitations"));
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  expect((await posted).postDataJSON()).toMatchObject({ email: null, max_uses: 12 });
+  await expect(page.getByRole("heading", { name: "Invite link ready" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to users" }).click();
+  await expect(page).toHaveURL(/\/admin\/clients\/users$/);
+});
+
+test("removing a client scope keeps affected claim mappings visible for correction", async ({ page }) => {
+  await mockApi(page);
+  const claim = { claim_name: "department", user_attribute_path: "/department", required_scope: "profile" };
+  await page.route("**/api/admin/clients", route => route.fulfill({ json: [
+    { ...client, scopes: ["openid", "profile"], claims: [claim] },
+  ] }));
+  await page.goto("/admin/clients/clients/one/edit");
+  const requiredScope = page.getByLabel("Required scope");
+  await expect(requiredScope).toHaveValue("profile");
+  await page.getByRole("checkbox", { name: /^profile/ }).uncheck();
+  await expect(requiredScope).toHaveValue("profile");
+  const save = page.getByRole("button", { name: "Save changes" });
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("department");
+  await requiredScope.selectOption("openid");
+  const saved = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/clients/one"));
+  await save.click();
+  expect((await saved).postDataJSON()).toMatchObject({
+    scopes: ["openid"], claims: [{ ...claim, required_scope: "openid" }],
+  });
 });

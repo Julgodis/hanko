@@ -28,6 +28,7 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
   const [deletingClientId, setDeletingClientId] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState("");
+  const enabledScopes = ["openid", ...scopes.filter((scope) => scope !== "openid")];
   function toggleScope(scope: (typeof AVAILABLE_SCOPES)[number]) {
     setScopes((current) => current.includes(scope)
       ? current.filter((item) => item !== scope)
@@ -59,6 +60,12 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
         required_scope: claim.required_scope || null,
       }));
 
+    const invalidClaim = claimMappings.find((claim) => claim.required_scope && !enabledScopes.includes(claim.required_scope));
+    if (invalidClaim) {
+      setError(`Enable the ${invalidClaim.required_scope} scope or change the required scope for the mapping “${invalidClaim.claim_name || invalidClaim.user_attribute_path}”.`);
+      return;
+    }
+
     setBusy(true);
     try {
       const payload = {
@@ -72,7 +79,7 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
           : { enabled: clientEnabled }),
         redirect_uris: redirects,
         post_logout_redirect_uris: splitLines(logoutUris),
-        scopes: ["openid", ...scopes.filter((scope) => scope !== "openid")],
+        scopes: enabledScopes,
         allowed_groups: allowedGroups,
         claims: claimMappings,
       };
@@ -176,7 +183,12 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
           {claims.map((claim, index) => <div className="claim-editor" key={index}>
             <label className="admin-field"><span>Claim name</span><input value={claim.claim_name} onChange={(event) => updateClaim(index, "claim_name", event.target.value)} placeholder="department" /></label>
             <label className="admin-field"><span>User attribute path</span><input value={claim.user_attribute_path} onChange={(event) => updateClaim(index, "user_attribute_path", event.target.value)} placeholder="/organization/department" /></label>
-            <label className="admin-field"><span>Required scope</span><select value={claim.required_scope} onChange={(event) => updateClaim(index, "required_scope", event.target.value)}><option value="">Always include</option>{["openid", ...scopes.filter((scope) => scope !== "openid")].map((scope) => <option value={scope} key={scope}>{scope}</option>)}</select></label>
+            <label className="admin-field"><span>Required scope</span><select value={claim.required_scope} onChange={(event) => updateClaim(index, "required_scope", event.target.value)}>
+              <option value="">Always include</option>
+              {claim.required_scope && !enabledScopes.includes(claim.required_scope) &&
+                <option value={claim.required_scope} disabled>{claim.required_scope} (disabled for this client)</option>}
+              {enabledScopes.map((scope) => <option value={scope} key={scope}>{scope}</option>)}
+            </select></label>
             <button className="claim-remove" type="button" aria-label="Remove custom claim" onClick={() => setClaims((current) => current.filter((_, claimIndex) => claimIndex !== index))}><Trash2 aria-hidden="true" /></button>
           </div>)}
           <button className="add-claim" type="button" onClick={() => setClaims((current) => [...current, { claim_name: "", user_attribute_path: "", required_scope: "" }])}><Plus aria-hidden="true" /> Add claim</button>
