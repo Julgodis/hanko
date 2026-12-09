@@ -1,5 +1,5 @@
 import { Dices, Eye, EyeOff, Shuffle } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import { HankoSeal, type HankoState } from "./HankoSeal";
 import { generateHankoPalette, makeHankoSeed, type HankoColorVariant } from "./generateHankoPath";
 
@@ -32,10 +32,32 @@ const PREVIEW_STATES: { state: HankoState; label: string }[] = [
 export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Props) {
   const [showPreview, setShowPreview] = useState(false);
   const [paletteSeed, setPaletteSeed] = useState(seed);
+  const swatches = useRef<(HTMLButtonElement | null)[]>([]);
   const generatedPalette = generateHankoPalette(paletteSeed);
   const palette: HankoColorVariant[] = generatedPalette.some((variant) => variant.color === color)
     ? generatedPalette
     : [...generatedPalette, { name: "Current", color, kind: color.startsWith("linear(") ? "gradient" : "solid" }];
+
+  function navigateColors(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    let step: number;
+    switch (event.key) {
+      case "ArrowLeft":
+      case "ArrowUp":
+        step = -1;
+        break;
+      case "ArrowRight":
+      case "ArrowDown":
+        step = 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const next = (index + step + palette.length) % palette.length;
+    swatches.current[next]?.focus();
+    onColorChange(palette[next].color);
+  }
 
   function randomizePattern() {
     const nextSeed = makeHankoSeed();
@@ -53,11 +75,14 @@ export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Pro
   return <section className="seal-customizer" aria-label="Hanko appearance">
     <div className="seal-customizer-controls">
       <div className="seal-color-options" role="radiogroup" aria-label="Generated Hanko colors">
-        {palette.map((variant) => <button
+        {palette.map((variant, index) => <button
           key={variant.name}
           className="seal-color-choice"
           type="button"
           role="radio"
+          ref={(button) => { swatches.current[index] = button; }}
+          tabIndex={color === variant.color ? 0 : -1}
+          onKeyDown={(event) => navigateColors(event, index)}
           aria-checked={color === variant.color}
           aria-label={variant.name}
           title={variant.name}
