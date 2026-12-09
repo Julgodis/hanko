@@ -51,3 +51,31 @@ test("invitation creation shows the returned link and can start a fresh draft", 
   await page.getByRole("button", { name: "Create another invite" }).click();
   await expect(page.getByLabel("Admin-only user label", { exact: false })).toBeEmpty();
 });
+
+test("removing an email recipient restores the invite's chosen user limit", async ({ page }) => {
+  await mockApi(page);
+  await page.goto("/admin/clients/users");
+  await page.getByRole("button", { name: "Create an invite" }).click();
+  await page.getByLabel("Admin-only user label").fill("Workshop");
+  const limit = page.getByLabel("User limit");
+  const recipient = page.getByLabel("Email recipient");
+  await limit.fill("12");
+  await recipient.fill("organizer@example.com");
+  await expect(limit).toBeDisabled();
+  await expect(limit).toHaveValue("1");
+  await recipient.clear();
+  await expect(limit).toBeEnabled();
+  await expect(limit).toHaveValue("12");
+
+  await page.route("**/api/admin/invitations", route => route.fulfill({
+    json: route.request().method() === "POST"
+      ? { id: "invite", enrollment_url: "https://id.example/?enroll=workshop", expires_at: 2000000000 }
+      : [],
+  }));
+  const posted = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/api/admin/invitations"));
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  expect((await posted).postDataJSON()).toMatchObject({ email: null, max_uses: 12 });
+  await expect(page.getByRole("heading", { name: "Invite link ready" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to users" }).click();
+  await expect(page).toHaveURL(/\/admin\/clients\/users$/);
+});
