@@ -731,7 +731,10 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
               <div><h2>OIDC profile</h2><p className="admin-hint">Choose the details shared when apps request the matching scopes.</p></div>
               {profileHydrated
                 ? <fieldset className="account-profile-fieldset" disabled={savingOidcProfile}>
-                    <ProfileFields value={profileDraft} onChange={setProfileDraft} requiredUserClaims={requiredUserClaims} />
+                    <ProfileFields value={profileDraft} requiredUserClaims={requiredUserClaims} onChange={draft => {
+                      setProfileDraft(draft);
+                      setOidcProfileMessage("");
+                    }} />
                   </fieldset>
                 : <p className="admin-message admin-message-error" role="alert">Your profile could not be loaded. Reload the page before editing it.</p>}
               {oidcProfileMessage && <p className={`admin-message${oidcProfileMessage.includes("saved") ? "" : " admin-message-error"}`} role={oidcProfileMessage.includes("saved") ? "status" : "alert"}>{oidcProfileMessage}</p>}
