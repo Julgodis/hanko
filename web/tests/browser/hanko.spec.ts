@@ -147,6 +147,39 @@ test("undo restores the previous palette and custom gradient without changing th
   await expect(undo).toBeHidden();
 });
 
+test("Replay restarts only the Accepted stamp and keeps keyboard focus", async ({ page }) => {
+  await mockApi(page);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto("/account/profile");
+  await page.getByRole("radio", { name: "Ink 1", exact: true }).click();
+  await page.getByRole("button", { name: "Random pattern" }).click();
+  await page.getByRole("button", { name: "Preview states" }).click();
+  const accepted = page.getByRole("img", { name: "Accepted Hanko preview", exact: true });
+  const replay = page.getByRole("button", { name: "Replay Accepted stamp" });
+  await page.keyboard.press("Tab");
+  await expect(replay).toBeFocused();
+
+  const gallery = page.locator(".seal-animation-gallery");
+  const starts = await gallery.evaluateHandle(el => {
+    const labels: string[] = [];
+    el.addEventListener("animationstart", event => {
+      const target = event.target as Element;
+      const label = target.closest('[role="img"]')?.getAttribute("aria-label");
+      if (label) labels.push(label);
+    });
+    return labels;
+  });
+  for (const key of ["Enter", "Space"]) {
+    await accepted.evaluate(async el => { await Promise.all(el.getAnimations().map(anim => anim.finished)); });
+    await starts.evaluate(labels => { labels.length = 0; });
+    await page.keyboard.press(key);
+    await expect.poll(() => starts.evaluate(labels => [...new Set(labels)]))
+      .toEqual(["Accepted Hanko preview"]);
+    await expect(accepted).toHaveCSS("animation-name", "hanko-impact");
+    await expect(replay).toBeFocused();
+  }
+});
+
 test("reduced-motion previews show the complete seal as soon as the gallery opens", async ({ page }) => {
   await mockApi(page);
   await page.route("**/api/session", route => route.fulfill({ json: {
@@ -173,6 +206,10 @@ test("reduced-motion previews show the complete seal as soon as the gallery open
   }
 
   await open.click();
+  await checkStaticGallery();
+  const replay = page.getByRole("button", { name: "Replay Accepted stamp" });
+  await replay.press("Enter");
+  await expect(replay).toBeFocused();
   await checkStaticGallery();
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect(outline).toHaveCSS("animation-name", "hanko-draw");
