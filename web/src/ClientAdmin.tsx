@@ -177,7 +177,9 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const [hankoColor, setHankoColor] = useState(() => session.hanko_color ? (session.hanko_color === "#d64135" ? ORIGINAL_HANKO_GRADIENT : session.hanko_color) : ORIGINAL_HANKO_GRADIENT);
   const [hankoSeed, setHankoSeed] = useState(() => session.hanko_seed ?? "hanko");
   const [savingHanko, setSavingHanko] = useState(false);
-  const [hankoMessage, setHankoMessage] = useState("");
+  const [hankoFeedback, setHankoFeedback] = useState<{ color: string; seed: string; message: string } | null>(null);
+  const hankoMessage = hankoFeedback?.color === hankoColor && hankoFeedback.seed === hankoSeed
+    ? hankoFeedback.message : "";
   const [profileDraft, setProfileDraft] = useState(() => createProfileDraft({
     username: session.oidc_username ?? "", displayName: session.oidc_name ?? "",
     pictureUrl: session.oidc_picture ?? "", phoneNumber: session.oidc_phone ?? "",
@@ -447,15 +449,16 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
 
   async function saveHanko() {
     setSavingHanko(true);
-    setHankoMessage("");
+    setHankoFeedback(null);
+    const style = { color: hankoColor, seed: hankoSeed };
     try {
       await api("/api/account/hanko", {
         method: "PUT",
-        body: json({ color: hankoColor, seed: hankoSeed }),
+        body: json(style),
       });
-      setHankoMessage("Your personal hanko is saved.");
+      setHankoFeedback({ ...style, message: "Your personal hanko is saved." });
     } catch (saveError) {
-      setHankoMessage(errorMessage(saveError, "save personal Hanko"));
+      setHankoFeedback({ ...style, message: errorMessage(saveError, "save personal Hanko") });
     } finally {
       setSavingHanko(false);
     }
