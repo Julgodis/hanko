@@ -691,8 +691,10 @@ html[data-private-info="visible"] .private-value:not([data-private-hidden="true"
 .invitation-expiry-setting > small { color: var(--ink-muted); font-size: 13px; line-height: 1.55; }
 .invitation-expiry-fields { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); gap: 10px; }
 .invitation-expiry-fields .admin-field { min-width: 0; }
-.invitation-email-action { width: fit-content; min-height: 42px; margin: 0; color: var(--ink); font-size: 14px; text-decoration: none; }
-.invitation-email-action svg { width: 16px; height: 16px; color: var(--vermilion); }
+.invitation-preview summary { cursor: pointer; }
+.invitation-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+.invitation-handoff-action { width: fit-content; min-height: 42px; margin: 0; color: var(--ink); font-size: 14px; text-decoration: none; }
+.invitation-handoff-action svg { width: 16px; height: 16px; color: var(--vermilion); }
 .invitation-user-label { display: inline-flex; width: fit-content; margin-top: 8px; padding: 4px 8px; border: 1px solid color-mix(in srgb, var(--vermilion), transparent 72%); border-radius: 99px; color: var(--vermilion-text); background: color-mix(in srgb, var(--vermilion), transparent 95%); font-size: 14px; }
 .invitation-remove { margin-top: 9px; padding: 0; border: 0; color: var(--error); background: transparent; font: inherit; font-size: 14px; cursor: pointer; }
 .invitation-remove:disabled { cursor: wait; opacity: .6; }

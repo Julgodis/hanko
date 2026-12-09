@@ -1,16 +1,20 @@
 import { useState, type FormEvent } from "react";
-import { Check, Mail, Plus } from "lucide-react";
+import { Check, Copy, Mail, Plus } from "lucide-react";
 import { PrivateValue } from "../components/PrivacyMode";
 import { Credential } from "./Credential";
 import { api, json, errorMessage } from "../lib/utils";
 import type { Group, CreatedInvitation } from "../lib/apiTypes";
 const EXPIRY_UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 60 * 60, days: 24 * 60 * 60, years: 365 * 24 * 60 * 60 } as const;
 type ExpiryUnit = keyof typeof EXPIRY_UNIT_SECONDS;
-function invitationEmailHref(invitation: CreatedInvitation) {
+function invitationMessage(invitation: CreatedInvitation) {
   const subject = "Your Hanko invite";
-  const expiry = new Date(invitation.expires_at * 1000).toLocaleString();
+  const expiry = new Date(invitation.expires_at * 1000).toLocaleString(undefined, {
+    day: "numeric", month: "long", year: "numeric",
+    hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "longOffset",
+  });
   const body = `You have been invited to set up a Hanko account.\n\nUse this link before ${expiry}:\n${invitation.enrollment_url}`;
-  return `mailto:${encodeURIComponent(invitation.email ?? "")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  const emailHref = `mailto:${encodeURIComponent(invitation.email ?? "")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  return { expiry, emailHref, text: `${subject}\n\n${body}` };
 }
 
 export function InvitationEditor({ groups, previewReady, closeUserForm, onCreated }: {
@@ -19,7 +23,7 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
   const [adminActionBusy, setAdminActionBusy] = useState(false);
   const [adminActionMessage, setAdminActionMessage] = useState("");
   const [copied, setCopied] = useState("");
-  function openCreateUser() { setCreatedInvitation(null); setAdminActionMessage(""); }
+  function openCreateUser() { setCreatedInvitation(null); setCopied(""); setAdminActionMessage(""); }
   const [invitationLabel, setInvitationLabel] = useState("");
   const [invitationEmail, setInvitationEmail] = useState("");
   const [invitationMaxUses, setInvitationMaxUses] = useState("1");
@@ -35,6 +39,7 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
     enrollment_url: "https://id.example.com/enroll/sample-invite-token",
     expires_at: 1_793_109_600,
   } : null);
+  const message = createdInvitation && invitationMessage(createdInvitation);
   async function createInvitation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAdminActionBusy(true);
@@ -73,11 +78,25 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
       setCopied(label);
       window.setTimeout(() => setCopied(""), 1600);
     } catch {
-      setCopied("");
+      setCopied(`${label}-failed`);
     }
   }
   return <>
-      {createdInvitation ? <section className="created-client" role="status"><div className="created-title"><span><Check aria-hidden="true" /></span><div><h2>Invite link ready</h2><p>Anyone with this link can join until it expires or reaches its user limit.</p></div></div><Credential label={<>Invite link · <PrivateValue>{createdInvitation.label}</PrivateValue></>} value={createdInvitation.enrollment_url} copied={copied === "invitation"} onCopy={() => copyValue("invitation", createdInvitation.enrollment_url)} />{createdInvitation.email && <a className="secondary-action invitation-email-action" href={invitationEmailHref(createdInvitation)}><Mail aria-hidden="true" />Email this invite</a>}<p className="created-footnote">Expires {new Date(createdInvitation.expires_at * 1000).toLocaleString()}. The link is shown only now, so copy it before leaving this page.</p><button className="client-list-action create-another-invite" type="button" onClick={openCreateUser}><Plus aria-hidden="true" /> Create another invite</button></section> : <form className="client-form admin-create-form user-create-page" onSubmit={createInvitation}>
+      {createdInvitation && message ? <section className="created-client" role="status">
+        <div className="created-title"><span><Check aria-hidden="true" /></span><div><h2>Invite link ready</h2><p>Anyone with this link can join until it expires or reaches its user limit.</p></div></div>
+        <Credential label={<>Invite link · <PrivateValue>{createdInvitation.label}</PrivateValue></>} value={createdInvitation.enrollment_url} copied={copied === "invitation"} onCopy={() => copyValue("invitation", createdInvitation.enrollment_url)} />
+        <details className="invitation-preview">
+          <summary>Preview invitation message</summary>
+          <p className="invitation-message">{message.text}</p>
+          <button type="button" className="secondary-action invitation-handoff-action" onClick={() => copyValue("message", message.text)}>
+            {copied === "message" ? <><Check aria-hidden="true" />Message copied</> : <><Copy aria-hidden="true" />Copy message</>}
+          </button>
+          {copied === "message-failed" && <p className="created-footnote">Select the message above and copy it manually.</p>}
+        </details>
+        {createdInvitation.email && <a className="secondary-action invitation-handoff-action" href={message.emailHref}><Mail aria-hidden="true" />Email this invite</a>}
+        <p className="created-footnote">Expires {message.expiry}. The link is shown only now, so copy it before leaving this page.</p>
+        <button className="client-list-action create-another-invite" type="button" onClick={openCreateUser}><Plus aria-hidden="true" /> Create another invite</button>
+      </section> : <form className="client-form admin-create-form user-create-page" onSubmit={createInvitation}>
               <label className="admin-field"><span>Admin-only user label</span><input autoComplete="off" maxLength={80} value={invitationLabel} onChange={(event) => setInvitationLabel(event.target.value)} placeholder="Community event" required /><small>This label appears only in the administrator’s user list.</small></label>
               <label className="admin-field"><span>Email recipient <em>Optional</em></span><input type="email" autoComplete="email" maxLength={320} value={invitationEmail} onChange={(event) => setInvitationEmail(event.target.value)} placeholder="person@example.com" /><small>Add an address to make this a one-use email invitation. You can open a prefilled email after creating it.</small></label>
               <div className="invitation-settings">
