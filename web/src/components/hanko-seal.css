@@ -35,10 +35,12 @@
 }
 
 .hanko-preparing .hanko-ink { opacity: .75; }
-.hanko-preparing .hanko-outline {
-  stroke-dasharray: 3150;
-  stroke-dashoffset: 3150;
-  animation: hanko-draw 1.45s cubic-bezier(.4, 0, .28, 1) forwards;
+@media (prefers-reduced-motion: no-preference) {
+  .hanko-preparing .hanko-outline {
+    stroke-dasharray: 3150;
+    stroke-dashoffset: 3150;
+    animation: hanko-draw 1.45s cubic-bezier(.4, 0, .28, 1) forwards;
+  }
 }
 .hanko-preparing .hanko-glyph { opacity: .35; }
 
