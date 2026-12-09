@@ -31,6 +31,10 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
   const effectiveMaxUses = email ? "1" : invitationMaxUses;
   const [invitationExpiry, setInvitationExpiry] = useState("15");
   const [invitationExpiryUnit, setInvitationExpiryUnit] = useState<ExpiryUnit>("minutes");
+  const maxExpiry = 10 * EXPIRY_UNIT_SECONDS.years / EXPIRY_UNIT_SECONDS[invitationExpiryUnit];
+  const expiry = Number(invitationExpiry);
+  const validExpiry = Number.isInteger(expiry) && expiry >= 1 && expiry <= maxExpiry;
+  const expiryRange = `1–${maxExpiry} ${invitationExpiryUnit}`;
   const [userGroups, setUserGroups] = useState<string[]>([]);
   const [createdInvitation, setCreatedInvitation] = useState<CreatedInvitation | null>(previewReady ? {
     id: "inv_preview_ready",
@@ -53,7 +57,7 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
           label,
           email,
           max_uses: Number(effectiveMaxUses),
-          expires_in: Number(invitationExpiry),
+          expires_in: expiry,
           expires_unit: invitationExpiryUnit,
           groups: userGroups,
         }),
@@ -101,11 +105,20 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
               <label className="admin-field"><span>Email recipient <em>Optional</em></span><input type="email" autoComplete="email" maxLength={320} value={invitationEmail} onChange={(event) => setInvitationEmail(event.target.value)} placeholder="person@example.com" /><small>Add an address to make this a one-use email invitation. You can open a prefilled email after creating it.</small></label>
               <div className="invitation-settings">
                 <label className="admin-field"><span>User limit</span><input type="number" min={1} max={500} value={effectiveMaxUses} onChange={(event) => setInvitationMaxUses(event.target.value)} disabled={Boolean(email)} required /><small>{email ? "Email invitations are limited to one user." : "How many accounts can use this link?"}</small></label>
-                <div className="invitation-expiry-setting"><div className="invitation-expiry-fields"><label className="admin-field"><span>Link expires in</span><input type="number" min={1} max={Math.floor((10 * 365 * 24 * 60 * 60) / EXPIRY_UNIT_SECONDS[invitationExpiryUnit])} value={invitationExpiry} onChange={(event) => setInvitationExpiry(event.target.value)} required /></label><label className="admin-field"><span>Unit</span><select value={invitationExpiryUnit} onChange={(event) => setInvitationExpiryUnit(event.target.value as ExpiryUnit)}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="years">Years</option></select></label></div><small>Up to 10 years.</small></div>
+                <div className="invitation-expiry-setting">
+                  <div className="invitation-expiry-fields">
+                    <label className="admin-field">
+                      <span>Link expires in</span>
+                      <input type="number" min={1} max={maxExpiry} value={invitationExpiry} onChange={(event) => setInvitationExpiry(event.target.value)} aria-invalid={!validExpiry} aria-describedby="invitation-expiry-range" required />
+                    </label>
+                    <label className="admin-field"><span>Unit</span><select value={invitationExpiryUnit} onChange={(event) => setInvitationExpiryUnit(event.target.value as ExpiryUnit)}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="years">Years</option></select></label>
+                  </div>
+                  <small id="invitation-expiry-range" aria-live="polite">{validExpiry ? `Range: ${expiryRange}.` : `Enter ${expiryRange}.`}</small>
+                </div>
               </div>
               {groups.length > 0 && <fieldset className="admin-options"><legend>Groups <em>Optional</em></legend><div className="admin-choice-grid">{groups.map((group) => <label className="admin-check" key={group.id}><input type="checkbox" checked={userGroups.includes(group.name)} onChange={() => setUserGroups((current) => current.includes(group.name) ? current.filter((name) => name !== group.name) : [...current, group.name])} /><span><strong><PrivateValue>{group.display_name}</PrivateValue></strong></span></label>)}</div></fieldset>}
               {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
-              <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || !invitationLabel.trim() || !Number(effectiveMaxUses) || Number(effectiveMaxUses) > 500}>{adminActionBusy ? "Creating link…" : "Create invite link"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeUserForm}>Cancel</button></div>
+              <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || !validExpiry || !invitationLabel.trim() || !Number(effectiveMaxUses) || Number(effectiveMaxUses) > 500}>{adminActionBusy ? "Creating link…" : "Create invite link"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeUserForm}>Cancel</button></div>
             </form>}
           </>;
 }
