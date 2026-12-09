@@ -25,10 +25,16 @@ export function canEditUserClaim(claim: string, hiddenClaims: ReadonlySet<string
 }
 
 export function canEditConfiguredUserClaim(claim: string, requiredUserClaims: string[], hiddenClaims: ReadonlySet<string> = hiddenUserClaims) {
-  const requiresAddressField = requiredUserClaims.some((requiredClaim) => userClaimDefinitions.address_user_claims.includes(requiredClaim));
-  return requiredUserClaims.includes(claim)
-    || (requiresAddressField && userClaimDefinitions.address_user_claims.includes(claim))
-    || canEditUserClaim(claim, hiddenClaims);
+  if (requiredUserClaims.includes(claim)) return true;
+  const addressClaims = userClaimDefinitions.address_user_claims;
+  if (claim === "address") {
+    return canEditUserClaim("address", hiddenClaims) || requiredUserClaims.some(required => addressClaims.includes(required));
+  }
+  if (addressClaims.includes(claim)) {
+    return requiredUserClaims.includes("address")
+      || (canEditUserClaim("address", hiddenClaims) && canEditUserClaim(claim, hiddenClaims));
+  }
+  return canEditUserClaim(claim, hiddenClaims);
 }
 
 export function isRequiredUserClaim(claim: string, requiredUserClaims: string[]) {

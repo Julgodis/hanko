@@ -22,8 +22,20 @@ test("required address fields remain editable and are included despite hidden co
   draft.address.country = "Sweden";
   draft.displayName = "Alice";
   assert.deepEqual(missingProfileClaims(draft, ["country", "name"]), []);
-  assert.equal(buildProfilePayload(draft, ["country"], hidden).address.country, "Sweden");
+  assert.deepEqual(buildProfilePayload(draft, ["country"], hidden).address, { country: "Sweden" });
   assert.deepEqual(missingProfileClaims(draft, ["address"]), []);
+});
+
+test("requiring country keeps an explicitly hidden street address out of the editor and save payload", () => {
+  const hidden = new Set(["country", "street_address"]);
+  const required = ["country"];
+  const draft = createProfileDraft({ address: { country: "Sweden", street_address: "10 Main Street", locality: "Oslo" } });
+  draft.address.country = "Norway";
+  const { address } = buildProfilePayload(draft, required, hidden);
+  assert.equal(address.country, "Norway");
+  assert.equal(address.locality, "Oslo");
+  assert.ok(!("street_address" in address));
+  assert.equal(canEditConfiguredUserClaim("street_address", required, hidden), false);
 });
 
 test("self-service drafts never submit administrator-managed application roles", () => {
