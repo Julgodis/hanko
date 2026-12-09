@@ -34,6 +34,7 @@ export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Pro
   const [paletteSeed, setPaletteSeed] = useState(seed);
   const [previousPalette, setPreviousPalette] = useState<{ paletteSeed: string; color: string } | null>(null);
   const randomColorButton = useRef<HTMLButtonElement>(null);
+  const [stampReplay, setStampReplay] = useState(0);
   const swatches = useRef<(HTMLButtonElement | null)[]>([]);
   const generatedPalette = generateHankoPalette(paletteSeed);
   const palette: HankoColorVariant[] = generatedPalette.some((variant) => variant.color === color)
@@ -112,8 +113,10 @@ export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Pro
     </div>
     {showPreview && <div className="seal-animation-gallery" aria-label="Hanko sign-in animation states">
       {PREVIEW_STATES.map(({ state, label }) => <div className="seal-animation-card" key={state}>
-        <HankoSeal key={`${seed}-${color}-${state}`} state={state} size={72} color={color} seed={seed} title={`${label} Hanko preview`} />
+        <HankoSeal key={`${seed}-${color}-${state === "stamping" ? stampReplay : state}`} state={state} size={72} color={color} seed={seed} title={`${label} Hanko preview`} />
         <span>{label}</span>
+        {state === "stamping" && <button className="seal-tool-button" type="button" aria-label="Replay Accepted stamp"
+          onClick={() => setStampReplay(count => count + 1)}>Replay</button>}
       </div>)}
     </div>}
   </section>;
