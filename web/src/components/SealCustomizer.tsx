@@ -1,4 +1,4 @@
-import { Dices, Eye, EyeOff, Shuffle } from "lucide-react";
+import { Dices, Eye, EyeOff, Shuffle, Undo2 } from "lucide-react";
 import { useRef, useState, type KeyboardEvent } from "react";
 import { HankoSeal, type HankoState } from "./HankoSeal";
 import { generateHankoPalette, makeHankoSeed, type HankoColorVariant } from "./generateHankoPath";
@@ -32,6 +32,8 @@ const PREVIEW_STATES: { state: HankoState; label: string }[] = [
 export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Props) {
   const [showPreview, setShowPreview] = useState(false);
   const [paletteSeed, setPaletteSeed] = useState(seed);
+  const [previousPalette, setPreviousPalette] = useState<{ paletteSeed: string; color: string } | null>(null);
+  const randomColorButton = useRef<HTMLButtonElement>(null);
   const swatches = useRef<(HTMLButtonElement | null)[]>([]);
   const generatedPalette = generateHankoPalette(paletteSeed);
   const palette: HankoColorVariant[] = generatedPalette.some((variant) => variant.color === color)
@@ -68,8 +70,17 @@ export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Pro
   function randomizeColor() {
     const nextPaletteSeed = makeHankoSeed();
     const nextPalette = generateHankoPalette(nextPaletteSeed);
+    setPreviousPalette({ paletteSeed, color });
     setPaletteSeed(nextPaletteSeed);
     onColorChange(chooseRandom(nextPalette.slice(1)).color);
+  }
+
+  function undoRandomColor() {
+    if (!previousPalette) return;
+    setPaletteSeed(previousPalette.paletteSeed);
+    onColorChange(previousPalette.color);
+    setPreviousPalette(null);
+    randomColorButton.current?.focus();
   }
 
   return <section className="seal-customizer" aria-label="Hanko appearance">
@@ -90,7 +101,8 @@ export function SealCustomizer({ color, seed, onColorChange, onSeedChange }: Pro
         ><span style={{ background: swatchPaint(variant.color) }} /></button>)}
       </div>
       <div className="seal-customizer-actions">
-        <button className="seal-tool-button" type="button" onClick={randomizeColor}><Shuffle aria-hidden="true" /> Random color</button>
+        <button ref={randomColorButton} className="seal-tool-button" type="button" onClick={randomizeColor}><Shuffle aria-hidden="true" /> Random color</button>
+        {previousPalette && <button className="seal-tool-button" type="button" onClick={undoRandomColor}><Undo2 aria-hidden="true" /> Undo</button>}
         <button className="seal-tool-button" type="button" onClick={randomizePattern}><Dices aria-hidden="true" /> Random pattern</button>
         <button className="seal-tool-button" type="button" aria-expanded={showPreview} onClick={() => setShowPreview((visible) => !visible)}>
           {showPreview ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}

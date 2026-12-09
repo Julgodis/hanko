@@ -103,6 +103,50 @@ test("random color saves the selected paint and restores the current swatch", as
   await expect(checked).toBeFocused();
 });
 
+test("undo restores the previous palette and custom gradient without changing the seal pattern", async ({ page }) => {
+  await mockApi(page);
+  const original = { color: "linear(#123456,#abcdef)", seed: "undo-test" };
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    authenticated: true, is_admin: false, setup_only: false, hanko_color: original.color, hanko_seed: original.seed,
+  } }));
+  await page.route("**/api/account/hanko", route => route.fulfill({ json: route.request().postDataJSON() }));
+  await page.goto("/account/profile");
+  const random = page.getByRole("button", { name: "Random color" });
+  const undo = page.getByRole("button", { name: "Undo", exact: true });
+  const group = page.getByRole("radiogroup", { name: "Generated Hanko colors" });
+  const checked = group.getByRole("radio", { checked: true });
+  const paints = () => group.locator('[role="radio"] span').evaluateAll(spans => spans.map(span => span.getAttribute("style")));
+  const preview = page.getByRole("img", { name: "Your personal Hanko preview" });
+  const glyph = preview.locator(".hanko-generated-glyph");
+  await expect(checked).toHaveAccessibleName("Current");
+  const palette = await paints();
+  const pattern = await glyph.getAttribute("d");
+  await expect(undo).toBeHidden();
+  await random.click();
+  expect(await paints()).not.toEqual(palette);
+  await expect(glyph).toHaveAttribute("d", pattern!);
+  await undo.click();
+  await expect(random).toBeFocused();
+  await expect(undo).toBeHidden();
+  expect(await paints()).toEqual(palette);
+  await expect(checked).toHaveAccessibleName("Current");
+  await expect(preview.locator("stop").first()).toHaveAttribute("stop-color", "#123456");
+  await expect(preview.locator("stop").last()).toHaveAttribute("stop-color", "#abcdef");
+  await expect(glyph).toHaveAttribute("d", pattern!);
+  const save = page.waitForRequest(request => request.url().endsWith("/api/account/hanko"));
+  await page.getByRole("button", { name: "Save your Hanko" }).click();
+  expect((await save).postDataJSON()).toEqual(original);
+
+  await random.click();
+  const shuffledPalette = await paints();
+  const shuffledChoice = await checked.getAttribute("aria-label");
+  await random.click();
+  await undo.click();
+  expect(await paints()).toEqual(shuffledPalette);
+  await expect(checked).toHaveAccessibleName(shuffledChoice!);
+  await expect(undo).toBeHidden();
+});
+
 test("reduced-motion previews show the complete seal as soon as the gallery opens", async ({ page }) => {
   await mockApi(page);
   await page.route("**/api/session", route => route.fulfill({ json: {
