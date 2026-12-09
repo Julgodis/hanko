@@ -6,7 +6,7 @@ import { Credential } from "./admin/Credential";
 import type { Session, Client, Group, AdminUser, Invitation, SigningKey, AccountPasskey, ConsentGrant, CreatedClient, RegistrationStart, AuthenticationStart, CredentialChangeApproval } from "./lib/apiTypes";
 import { Check, Fingerprint, KeyRound, LogOut, Pencil, Plus, Shield, ShieldCheck, Users, UserRound, Stamp, Trash2 } from "lucide-react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
-import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { HankoSeal } from "./components/HankoSeal";
 import { PrivateValue } from "./components/PrivacyMode";
@@ -189,6 +189,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const [savingOidcProfile, setSavingOidcProfile] = useState(false);
   const [oidcProfileMessage, setOidcProfileMessage] = useState("");
   const [invitations, setInvitations] = useState<Invitation[]>([]);
+  const addGroupButton = useRef<HTMLButtonElement>(null);
   const [deletingGroupId, setDeletingGroupId] = useState("");
   const [adminActionBusy, setAdminActionBusy] = useState(false);
   const [adminActionMessage, setAdminActionMessage] = useState("");
@@ -316,6 +317,8 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     const confirmed = window.confirm(`Delete ${group.display_name}? This permanently removes its ${memberLabel} and scoped claims, and removes it from pending invite links. A group used by a client access policy must first be removed from that policy.`);
     if (!confirmed) return;
 
+    // The Delete button loses focus as soon as the pending request disables it.
+    addGroupButton.current?.focus();
     setDeletingGroupId(group.id);
     setAdminActionBusy(true);
     setAdminActionMessage("");
@@ -695,7 +698,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
           {activeTab === "users" && isAdmin && userFormOpen && <InvitationEditor groups={groups} previewReady={previewScreen === "invite-ready"} closeUserForm={closeUserForm} onCreated={async () => setInvitations(await api<Invitation[]>("/api/admin/invitations"))} />}
 
           {activeTab === "groups" && isAdmin && !groupFormOpen && <>
-            <div className="client-list-heading user-list-heading"><h2>Groups <span>{groups.length}</span></h2><button className="client-add-action" type="button" onClick={openCreateGroup}><Plus aria-hidden="true" /> Add a group</button></div>
+            <div className="client-list-heading user-list-heading"><h2>Groups <span>{groups.length}</span></h2><button ref={addGroupButton} className="client-add-action" type="button" onClick={openCreateGroup}><Plus aria-hidden="true" /> Add a group</button></div>
             {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
             <section className="registered-clients admin-records user-records">{groups.length === 0 ? <p className="admin-hint">No groups have been created.</p> : <div className="admin-table-scroll"><table className="admin-table group-table">
               <thead><tr><th scope="col">Group name</th><th scope="col">Display name</th><th scope="col">Claims</th><th scope="col">Members</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
