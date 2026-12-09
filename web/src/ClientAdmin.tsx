@@ -143,6 +143,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const editingUser = users.find(user => user.id === route.userId) ?? null;
   const [signingKeys, setSigningKeys] = useState<SigningKey[]>([]);
   const [tabLoading, setTabLoading] = useState(true);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [loadError, setLoadError] = useState("");
   const [sessionsRevoked, setSessionsRevoked] = useState(false);
   const [error, setError] = useState("");
@@ -255,7 +256,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     }
     void loadTabData();
     return () => { active = false; };
-  }, [activeTab, isAdmin]);
+  }, [activeTab, isAdmin, loadAttempt]);
 
   async function revokeConsent(grant: ConsentGrant) {
     setConsentActionId(grant.client_id);
@@ -508,7 +509,6 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
 
   function resetTabState() {
     setAdminActionMessage("");
-    setLoadError("");
     setError("");
   }
 
@@ -611,8 +611,10 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
           <h1 id="admin-page-title">{title}</h1>
           <p>{description}</p>
         </header>
-        {loadError && <p className="admin-message admin-message-error" role="alert">{loadError}</p>}
-        {tabLoading ? <div className="admin-loading"><HankoSeal size={42} /><p>Loading…</p></div> : <>
+        {tabLoading ? <div className="admin-loading"><HankoSeal size={42} /><p>Loading…</p></div> : loadError ? <div>
+          <p className="admin-message admin-message-error" role="alert">{loadError}</p>
+          <button type="button" className="client-list-action" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Retry</button>
+        </div> : <>
           {activeTab === "clients" && isAdmin && clientFormMode === null && <>
     <section className="registered-clients">
       <div className="client-list-heading">
@@ -793,7 +795,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
             </form>}
           </section>}
         </>}
-        {isAdmin && (groupFormOpen || userClaimsReturnGroup) && (!editingGroupId || groupBeingEdited) && <div hidden={activeTab !== "groups" || tabLoading}>
+        {isAdmin && (groupFormOpen || userClaimsReturnGroup) && (!editingGroupId || groupBeingEdited) && <div hidden={activeTab !== "groups" || tabLoading || Boolean(loadError)}>
           <GroupEditor key={editingGroupId || "new"} group={groupBeingEdited} usersRevision={usersRevision} closeGroupForm={closeGroupForm}
             onSaved={async () => { setGroups(await api<Group[]>("/api/admin/groups")); closeGroupForm(); }}
             onMembersSaved={setGroups} openEditUser={openEditUser} />
