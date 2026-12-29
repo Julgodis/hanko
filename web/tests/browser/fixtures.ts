@@ -12,7 +12,7 @@ export async function mockApi(page: Page, authenticated = true) {
     if (path === "/api/session") data = { authenticated, is_admin: authenticated, setup_only: false };
     else if (path === "/api/setup-status") data = { initialized: true, bootstrap_enabled: false };
     else if (path === "/api/admin/users") data = users;
-    else if (path === "/api/invitations/validate") data = { valid: true, in_progress: false };
+    else if (path === "/api/invitations/validate") data = { valid: true, in_progress: false, resumable: false };
     else data = [];
     await route.fulfill({ json: data });
   });

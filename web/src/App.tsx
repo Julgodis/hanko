@@ -7,7 +7,7 @@ import FirstRun from "./FirstRun";
 import { HankoSeal, type HankoState } from "./components/HankoSeal";
 import { PrivateValue } from "./components/PrivacyMode";
 import { ApiError, api, json, logUiIssue } from "./lib/utils";
-import type { Session, SetupStatus, AuthorizationRequest, AuthenticationStart } from "./lib/apiTypes";
+import type { Session, SetupStatus, AuthorizationRequest, AuthenticationStart, Enrollment, InvitationValidation } from "./lib/apiTypes";
 
 type Phase = "idle" | "preparing" | "authenticating" | "success" | "error";
 
@@ -68,7 +68,7 @@ function App() {
   const navigate = useNavigate();
   const requestId = useMemo(() => new URLSearchParams(window.location.search).get("request_id"), []);
   const authorizationPageError = useMemo(() => new URLSearchParams(window.location.search).get("hanko_error"), []);
-  const [enrollmentToken, setEnrollmentToken] = useState(() => new URLSearchParams(window.location.search).get("enroll"));
+  const [invitation, setInvitation] = useState<Enrollment | null>(null);
   const clientsRoute = pathname === "/admin/clients" || pathname.startsWith("/admin/clients/");
   const accountRoute = pathname === "/account" || pathname.startsWith("/account/");
   const homeRoute = pathname === "/";
@@ -79,10 +79,10 @@ function App() {
   const [loadError, setLoadError] = useState<UserFacingError | null>(null);
 
   useEffect(() => {
-    if (homeRoute && session?.authenticated && !session.setup_only && !requestId) {
+    if (homeRoute && session?.authenticated && !session.setup_only && !requestId && !invitation) {
       navigate("/account", { replace: true });
     }
-  }, [homeRoute, navigate, requestId, session]);
+  }, [homeRoute, invitation, navigate, requestId, session]);
 
   async function loadAuthorizationRequest(id: string): Promise<AuthorizationRequest> {
     let authorizationRequest = await api<AuthorizationRequest>(
@@ -114,29 +114,35 @@ function App() {
           api<Session>("/api/session"),
           api<SetupStatus>("/api/setup-status"),
         ]);
-        let activeEnrollment = Boolean(enrollmentToken);
-        if (enrollmentToken && identity.authenticated && !identity.setup_only) {
+        if (!active) return;
+        const enrollmentToken = new URLSearchParams(window.location.search).get("enroll");
+        let checkedInvitation: Enrollment | null = null;
+        if (enrollmentToken) {
           try {
-            const invitation = await api<{ valid: boolean; in_progress: boolean }>("/api/invitations/validate", {
+            const validation = await api<InvitationValidation>("/api/invitations/validate", {
               method: "POST",
               body: json({ token: enrollmentToken }),
             });
-            if (!invitation.valid && !invitation.in_progress) {
-              activeEnrollment = false;
-              const cleanUrl = new URL(window.location.href);
-              cleanUrl.searchParams.delete("enroll");
-              window.history.replaceState(null, "", cleanUrl);
-              if (active) setEnrollmentToken(null);
-            }
+            checkedInvitation = { ...validation, token: enrollmentToken };
           } catch (cause) {
-            logUiIssue("recover completed invitation", cause);
+            logUiIssue("validate invitation", cause);
+            if (active) setLoadError({
+              title: "We couldn’t check this invite",
+              text: "Try again in a moment. Your invite link is still available.",
+              retry: true,
+            });
+            return;
+          }
+          if (!active) return;
+          if (identity.authenticated && !identity.setup_only && !checkedInvitation.valid && !checkedInvitation.in_progress) {
+            retireEnrollmentUrl();
+            checkedInvitation = null;
           }
         }
-        const setupStage = !setup.initialized || identity.setup_only || activeEnrollment;
-        if (active) {
-          setSession(identity);
-          setSetupStatus(setup);
-        }
+        const setupStage = !setup.initialized || identity.setup_only || Boolean(checkedInvitation);
+        setInvitation(checkedInvitation);
+        setSession(identity);
+        setSetupStatus(setup);
         let authorizationRequest: AuthorizationRequest | null = null;
         if (requestId && !setupStage) {
           authorizationRequest = await loadAuthorizationRequest(requestId);
@@ -155,7 +161,7 @@ function App() {
     }
     void load();
     return () => { active = false; };
-  }, [authorizationPageError, enrollmentToken, requestId]);
+  }, [authorizationPageError, requestId]);
 
   async function refreshSession() {
     const [identity, authorizationRequest] = await Promise.all([
@@ -185,9 +191,8 @@ function App() {
     ]);
     setSession(identity);
     setSetupStatus(setup);
-    // Clear any enrollment token from the URL and app state after loading the account.
     retireEnrollmentUrl();
-    setEnrollmentToken(null);
+    setInvitation(null);
     if (requestId) setRequest(authorizationRequest);
   }
 
@@ -212,17 +217,26 @@ function App() {
     </Scene>;
   }
 
-  if (setupStatus && (!setupStatus.initialized || session?.setup_only || enrollmentToken)) {
-    if (!setupStatus.bootstrap_enabled && !session?.setup_only && !enrollmentToken) {
+  if (setupStatus && (!setupStatus.initialized || session?.setup_only || invitation)) {
+    if (!setupStatus.bootstrap_enabled && !session?.setup_only && !invitation) {
       return <Scene phase="error"><Seal phase="error" /><Copy title="Hanko setup is disabled" text="Configure a bootstrap token on the server to create the first administrator." /></Scene>;
     }
+    // A new invitation starts a new identity, even in a signed-in browser.
+    const setup = session?.setup_only && (!invitation || invitation.resumable) ? session : null;
     return <FirstRun
-      hasSetupSession={session?.setup_only ?? false}
-      invitationToken={enrollmentToken}
+      hasSetupSession={Boolean(setup)}
+      invitation={invitation}
       loginAttemptDuringSetup={Boolean(requestId)}
-      initialColor={session?.hanko_color ?? undefined}
-      initialSeed={session?.hanko_seed ?? undefined}
-      initialProfile={{ username: session?.oidc_username ?? "", displayName: session?.oidc_name ?? "", pictureUrl: session?.oidc_picture ?? "", phoneNumber: session?.oidc_phone ?? "", address: session?.oidc_address ?? undefined, profileClaims: session?.oidc_profile_claims ?? undefined }}
+      initialColor={setup?.hanko_color ?? undefined}
+      initialSeed={setup?.hanko_seed ?? undefined}
+      initialProfile={setup ? {
+        username: setup.oidc_username ?? "",
+        displayName: setup.oidc_name ?? "",
+        pictureUrl: setup.oidc_picture ?? "",
+        phoneNumber: setup.oidc_phone ?? "",
+        address: setup.oidc_address ?? undefined,
+        profileClaims: setup.oidc_profile_claims ?? undefined,
+      } : undefined}
       requiredUserClaims={session?.required_user_claims ?? []}
       onRegistrationComplete={retireEnrollmentUrl}
       onComplete={completeSetup}

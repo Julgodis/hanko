@@ -42,6 +42,9 @@ export type Invitation = {
   revoked: boolean;
 };
 
+export type InvitationValidation = { valid: boolean; in_progress: boolean; resumable: boolean };
+export type Enrollment = InvitationValidation & { token: string };
+
 export type CreatedInvitation = { id: string; label: string; email: string | null; enrollment_url: string; expires_at: number };
 
 export type SigningKey = { kid: string; algorithm: string; status: string; created_at: number; retire_after: number | null };

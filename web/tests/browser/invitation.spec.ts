@@ -11,6 +11,61 @@ test("an invitation survives reload before a setup session exists", async ({ pag
   await expect(page).toHaveURL(/enroll=invitation-token/);
 });
 
+test("only the invitation reserved by this setup restores the saved profile", async ({ page }) => {
+  await mockApi(page, false);
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    authenticated: true, setup_only: true, is_admin: false,
+    oidc_username: "saved-guest", oidc_name: "Guest", oidc_phone: "+46123456789",
+    oidc_profile_claims: { nickname: "Saved nickname" }, hanko_seed: "saved-seal", hanko_color: "#123456",
+  } }));
+  const checked: string[] = [];
+  await page.route("**/api/invitations/validate", route => {
+    const token = route.request().postDataJSON().token;
+    checked.push(token);
+    return route.fulfill({ json: {
+      valid: token === "new", in_progress: token !== "new", resumable: token === "mine",
+    } });
+  });
+  const username = page.getByPlaceholder("Used as preferred_username");
+  const phone = page.getByRole("textbox", { name: /^Phone number/ });
+  const next = page.getByRole("button", { name: "Continue", exact: true });
+
+  await page.goto("/?enroll=mine");
+  await expect(username).toHaveValue("saved-guest");
+  await expect(page.getByPlaceholder("How apps should know you")).toHaveValue("Guest");
+  await expect(phone).toHaveValue("+46123456789");
+  await expect(page.getByText(/Your invite is reserved/)).toBeVisible();
+  await expect(next).toBeEnabled();
+
+  await page.goto("/?enroll=another-reservation");
+  await expect(username).toBeEmpty();
+  await expect(next).toBeDisabled();
+  await page.goto("/?enroll=new");
+  await expect(username).toBeEmpty();
+  await expect(page.getByPlaceholder("How apps should know you")).toBeEmpty();
+  await expect(phone).toBeEmpty();
+  await expect(next).toBeEnabled();
+  expect(checked).toEqual(["mine", "another-reservation", "new"]);
+});
+
+test("invite validation failure keeps the link for retry without showing account details", async ({ page }) => {
+  await mockApi(page);
+  await page.route("**/api/session", route => route.fulfill({ json: {
+    authenticated: true, setup_only: false, is_admin: true, oidc_username: "admin", oidc_name: "Administrator",
+  } }));
+  await page.route("**/api/invitations/validate", route => route.fulfill({
+    status: 503, json: { error: "temporarily unavailable" },
+  }), { times: 1 });
+  await page.goto("/?enroll=invitation-token");
+  await expect(page.getByRole("heading", { name: "We couldn’t check this invite" })).toBeVisible();
+  await expect(page.getByPlaceholder("Used as preferred_username")).toHaveCount(0);
+  await expect(page).toHaveURL(/enroll=invitation-token/);
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(page.getByPlaceholder("Used as preferred_username")).toBeEmpty();
+  await expect(page.getByPlaceholder("How apps should know you")).toBeEmpty();
+  await expect(page).toHaveURL(/enroll=invitation-token/);
+});
+
 test.describe("recipient message", () => {
   test.use({ locale: "en-GB", timezoneId: "Europe/Stockholm", permissions: ["clipboard-read", "clipboard-write"] });
 

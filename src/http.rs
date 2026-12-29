@@ -2297,6 +2297,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_matching_setup_session_can_resume_an_invitation() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        let mut tokens = Vec::new();
+        for uses in [1, 2] {
+            let response = browser_request(
+                &app,
+                "POST",
+                "/api/admin/invitations",
+                &admin,
+                serde_json::json!({"label":"Test", "max_uses":uses, "expires_in":1, "expires_unit":"hours"}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let invite = response_json(response).await;
+            let (_, token) = invite["enrollment_url"]
+                .as_str()
+                .unwrap()
+                .split_once("enroll=")
+                .unwrap();
+            tokens.push(token.to_owned());
+        }
+        let mut setups = Vec::new();
+        for token in &tokens {
+            let response = browser_request(
+                &app,
+                "POST",
+                "/api/invitations/consume",
+                "",
+                serde_json::json!({"token":token}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            setups.push(response_cookies(&response));
+        }
+        for (index, token) in tokens.iter().enumerate() {
+            for cookies in ["", &admin, &setups[0], &setups[1]] {
+                let response = browser_request(
+                    &app,
+                    "POST",
+                    "/api/invitations/validate",
+                    cookies,
+                    serde_json::json!({"token":token}),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                let status = response_json(response).await;
+                assert_eq!(status["valid"], index == 1);
+                assert_eq!(status["in_progress"], index == 0);
+                assert_eq!(status["resumable"], cookies == setups[index]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_invitation_requests_preserve_existing_login_cookies() {
         let (app, database) = test_app_with_database(local_config()).await;
         let cookies = admin_cookies(&database).await;

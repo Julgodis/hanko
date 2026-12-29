@@ -13,11 +13,28 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
   await page.locator('input[type="password"]').fill("browser-test-bootstrap");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "OIDC information" })).toBeVisible();
+  await page.getByPlaceholder("Used as preferred_username").fill("browser-admin");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Create your Hanko" })).toBeVisible();
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await page.getByRole("button", { name: "Register passkey", exact: true }).click();
   await expect(page).toHaveURL(/\/account\/profile$/);
+
+  for (const byName of [false, true]) {
+    await test.step(byName ? "sign in by account name" : "sign in with a discoverable passkey", async () => {
+      await context.clearCookies();
+      await page.goto("/account/profile");
+      if (byName) {
+        await page.getByRole("button", { name: "Passkey not listed? Use account name" }).click();
+        await page.getByLabel("Account name or email").fill("browser-admin");
+      }
+      await page.getByRole("button", { name: "Sign in with passkey", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Your profile", exact: true })).toBeVisible();
+      expect(await (await context.request.get("/api/session")).json()).toMatchObject({
+        authenticated: true, is_admin: true, username: "browser-admin", setup_only: false,
+      });
+    });
+  }
 
   const csrf = (await context.cookies()).find(cookie => cookie.name === "hanko_csrf")!.value;
   const callback = "http://127.0.0.1:5179/tests/browser/client.html";
@@ -132,6 +149,20 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
     expect(links).toHaveLength(2);
   });
 
+  await test.step("confirm passkey changes with the current authenticator", async () => {
+    await page.goto("/account/passkeys");
+    const remove = page.getByRole("button", { name: "Remove", exact: true });
+    await expect(remove).toBeDisabled();
+    await page.getByRole("button", { name: "Add passkey", exact: true }).click();
+    await expect(remove).toHaveCount(2);
+    await remove.first().click();
+    await page.getByPlaceholder("Type REMOVE").fill("REMOVE");
+    await page.getByRole("button", { name: "Remove passkey", exact: true }).click();
+    await expect(page.getByText("Passkey removed.", { exact: true })).toBeVisible();
+    await expect(remove).toBeDisabled();
+    expect(await (await context.request.get("/api/passkeys")).json()).toHaveLength(1);
+  });
+
   let failSetupStatus = false;
   let registrationVerifications = 0;
   await page.route("**/api/setup-status", async route => {
@@ -150,6 +181,8 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
 
   await page.goto(completedInvite.enrollment_url);
   await expect(page.getByRole("heading", { name: "Set up your account" })).toBeVisible();
+  await expect(page.getByPlaceholder("Used as preferred_username")).toBeEmpty();
+  await expect(page).toHaveURL(completedInvite.enrollment_url);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Create your Hanko" })).toBeVisible();
   await page.getByRole("button", { name: "Continue", exact: true }).click();

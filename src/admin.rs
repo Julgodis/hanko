@@ -147,6 +147,7 @@ struct ConsumeInvitation {
 struct InvitationValidation {
     valid: bool,
     in_progress: bool,
+    resumable: bool,
 }
 
 #[derive(Serialize)]
@@ -1616,41 +1617,49 @@ async fn validate_invitation(
     {
         return Err(AdminError::rate_limited());
     }
-    let (valid, in_progress) = if (32..=128).contains(&input.token.len()) {
+    let (valid, in_progress, resumable) = if (32..=128).contains(&input.token.len()) {
         let now = unix_now();
-        let token_hash = digest(&input.token);
-        sqlx::query_as::<_, (bool, bool)>(
+        // A full invitation can have reservations in several browsers. Only
+        // resume the setup session that belongs to this particular link.
+        let setup_user = load_session(&headers, &state.database)
+            .await
+            .map_err(|_| AdminError::internal())?
+            .filter(|session| session.setup_only)
+            .map(|session| session.user_id);
+        sqlx::query_as::<_, (bool, bool, bool)>(
             "SELECT EXISTS(
                 SELECT 1 FROM invitation_links
-                WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
-                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?) < max_uses
+                WHERE token_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2
+                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?2) < max_uses
             ) OR EXISTS(
                 SELECT 1 FROM enrollment_invitations
-                WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+                WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
                     AND EXISTS (SELECT 1 FROM users WHERE users.id = enrollment_invitations.user_id AND users.disabled_at IS NULL)
                     AND NOT EXISTS (SELECT 1 FROM passkeys WHERE passkeys.user_id = enrollment_invitations.user_id)
             ), EXISTS(
                 SELECT 1 FROM invitation_links
-                WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                WHERE token_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2
                     AND use_count < max_uses
-                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?) >= max_uses
+                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?2) >= max_uses
+            ), EXISTS(
+                SELECT 1 FROM users u JOIN invitation_links i ON i.id = u.invitation_link_id
+                WHERE u.id = ?3 AND i.token_hash = ?1 AND i.revoked_at IS NULL
+                    AND i.expires_at > ?2 AND u.invitation_reserved_until > ?2
+            ) OR EXISTS(
+                SELECT 1 FROM enrollment_invitations
+                WHERE user_id = ?3 AND token_hash = ?1 AND consumed_at IS NOT NULL AND expires_at > ?2
             )",
         )
-        .bind(&token_hash)
+        .bind(digest(&input.token))
         .bind(now)
-        .bind(now)
-        .bind(&token_hash)
-        .bind(now)
-        .bind(&token_hash)
-        .bind(now)
-        .bind(now)
+        .bind(setup_user)
         .fetch_one(&state.database.pool)
         .await
         .map_err(|_| AdminError::internal())?
     } else {
-        (false, false)
+        (false, false, false)
     };
-    if !valid && !in_progress {
+    if !valid && !in_progress && !resumable {
         tracing::warn!(
             endpoint = "/api/invitations/validate",
             token_length = input.token.len(),
@@ -1658,7 +1667,12 @@ async fn validate_invitation(
             "invitation is invalid, expired, revoked, or unavailable"
         );
     }
-    Ok(Json(InvitationValidation { valid, in_progress }).into_response())
+    Ok(Json(InvitationValidation {
+        valid,
+        in_progress,
+        resumable,
+    })
+    .into_response())
 }
 
 async fn consume_invitation(
