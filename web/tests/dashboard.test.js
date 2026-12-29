@@ -16,13 +16,14 @@ test("personal account sections work without calling unavailable admin endpoints
 });
 
 test("non-administrators never request admin resources", async () => {
-  for (const tab of ["clients", "users", "groups", "keys"]) {
+  for (const tab of ["clients", "users", "invite", "groups", "keys"]) {
     assert.deepEqual(await loadDashboardTab(tab, false, async () => assert.fail("unexpected request")), {});
   }
 });
 
 test("invitation and client editors receive groups alongside their section data", async () => {
   const load = async path => [path];
+  assert.deepEqual(await loadDashboardTab("invite", true, load), { groups: ["/api/admin/groups"] });
   const users = await loadDashboardTab("users", true, load);
   assert.deepEqual(users.groups, ["/api/admin/groups"]);
   assert.deepEqual(users.invitations, ["/api/admin/invitations"]);

@@ -4,7 +4,7 @@ use sqlx::Row;
 use url::Url;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    Credential, DiscoverableAuthentication, DiscoverableKey, Passkey, PasskeyAuthentication,
+    AuthenticationResult, Credential, DiscoverableAuthentication, Passkey, PasskeyAuthentication,
     PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn,
     WebauthnBuilder,
 };
@@ -89,6 +89,51 @@ pub enum WebauthnError {
     Configuration,
     #[error("too many active WebAuthn ceremonies")]
     Capacity,
+}
+
+struct StoredPasskey {
+    id: String,
+    original_json: String,
+    passkey: Passkey,
+}
+
+impl StoredPasskey {
+    fn apply_authentication(&mut self, result: &AuthenticationResult) -> Result<(), WebauthnError> {
+        let stored: Credential = self.passkey.clone().into();
+        if !result.user_verified() || (result.counter() > 0 && result.counter() <= stored.counter) {
+            return Err(WebauthnError::Authentication);
+        }
+        self.passkey
+            .update_credential(result)
+            .ok_or(WebauthnError::Authentication)?;
+        Ok(())
+    }
+
+    async fn save(
+        self,
+        connection: &mut sqlx::SqliteConnection,
+        user_id: &str,
+        now: i64,
+    ) -> Result<(), WebauthnError> {
+        // Only replace the credential we verified. A concurrent change to its
+        // counter or a revocation must cancel this authentication.
+        let updated = sqlx::query(
+            "UPDATE passkeys SET passkey_json = ?, last_used_at = ?
+             WHERE id = ? AND user_id = ? AND passkey_json = ?
+               AND EXISTS (SELECT 1 FROM users WHERE id = passkeys.user_id AND disabled_at IS NULL)",
+        )
+        .bind(serde_json::to_string(&self.passkey)?)
+        .bind(now)
+        .bind(self.id)
+        .bind(user_id)
+        .bind(self.original_json)
+        .execute(connection)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(WebauthnError::Authentication);
+        }
+        Ok(())
+    }
 }
 
 impl WebauthnService {
@@ -279,7 +324,6 @@ impl WebauthnService {
             .cred_props
             .as_ref()
             .and_then(|props| props.rk);
-        let credential_id = passkey.cred_id().as_ref().to_vec();
         let now = unix_now();
         let mut transaction = self.database.pool.begin().await?;
         if cred_props_rk == Some(false) {
@@ -341,7 +385,7 @@ impl WebauthnService {
         sqlx::query("INSERT INTO passkeys (id, user_id, credential_id, passkey_json, label, created_at) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(Uuid::new_v4().to_string())
             .bind(user_id)
-            .bind(credential_id)
+            .bind(passkey.cred_id().as_slice())
             .bind(serde_json::to_string(&passkey)?)
             .bind(normalize_label(label))
             .bind(now)
@@ -457,49 +501,16 @@ impl WebauthnService {
         else {
             return Err(WebauthnError::Ceremony);
         };
-        let rows = sqlx::query("SELECT id, passkey_json FROM passkeys WHERE user_id = ?")
-            .bind(user_id)
-            .fetch_all(&self.database.pool)
-            .await?;
-        let mut passkeys = rows
-            .into_iter()
-            .map(|row| {
-                let id: String = row.try_get("id")?;
-                let value: String = row.try_get("passkey_json")?;
-                Ok::<_, WebauthnError>((id, serde_json::from_str::<Passkey>(&value)?))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if passkeys.is_empty()
-            || (action == "remove"
-                && !target_passkey_id
-                    .as_ref()
-                    .is_some_and(|target| passkeys.iter().any(|(id, _)| id == target)))
-        {
-            return Err(WebauthnError::Authentication);
-        }
         let result = self
             .webauthn
             .finish_passkey_authentication(&credential, &state)
             .map_err(|_| WebauthnError::Authentication)?;
-        if !result.user_verified() {
-            return Err(WebauthnError::Authentication);
-        }
-        let credential_id = result.cred_id().as_ref().to_vec();
-        let (passkey_id, passkey) = passkeys
-            .iter_mut()
-            .find(|(_, passkey)| passkey.cred_id().as_ref() == credential_id)
-            .ok_or(WebauthnError::Authentication)?;
-        let stored_credential: Credential = passkey.clone().into();
-        if result.counter() > 0 && result.counter() <= stored_credential.counter {
-            return Err(WebauthnError::Authentication);
-        }
-        passkey
-            .update_credential(&result)
-            .ok_or(WebauthnError::Authentication)?;
+        let mut stored = self.load_passkey(user_id, result.cred_id()).await?;
+        stored.apply_authentication(&result)?;
 
         let approval_token = random_secret();
         let now = unix_now();
-        let mut transaction = self.database.pool.begin().await?;
+        let mut transaction = self.database.pool.begin_with("BEGIN IMMEDIATE").await?;
         let active_session: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_hash = ? AND user_id = ? AND setup_only = 0 AND expires_at > ?) AND EXISTS(SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL)")
             .bind(session_hash)
             .bind(user_id)
@@ -510,18 +521,19 @@ impl WebauthnService {
         if !active_session {
             return Err(WebauthnError::User);
         }
-        let updated = sqlx::query(
-            "UPDATE passkeys SET passkey_json = ?, last_used_at = ? WHERE id = ? AND user_id = ?",
-        )
-        .bind(serde_json::to_string(passkey)?)
-        .bind(now)
-        .bind(passkey_id.as_str())
-        .bind(user_id)
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(WebauthnError::Authentication);
+        if action == "remove" {
+            let target_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id = ? AND user_id = ?)",
+            )
+            .bind(&target_passkey_id)
+            .bind(user_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !target_exists {
+                return Err(WebauthnError::Authentication);
+            }
         }
+        stored.save(&mut transaction, user_id, now).await?;
         sqlx::query("DELETE FROM credential_change_approvals WHERE expires_at <= ? OR consumed_at IS NOT NULL OR (user_id = ? AND session_hash = ? AND action = ? AND target_passkey_id IS ?)")
             .bind(now)
             .bind(user_id)
@@ -606,78 +618,66 @@ impl WebauthnService {
         let (account_user_id, state) = self
             .consume_login_ceremony(ceremony_id, browser_hash)
             .await?;
-        let user_id = match &state {
-            CeremonyState::Authentication(_) if account_user_id.is_none() => self
-                .webauthn
-                .identify_discoverable_authentication(&credential)
-                .map_err(|_| WebauthnError::Authentication)?
-                .0
-                .to_string(),
-            CeremonyState::AccountAuthentication(_) => {
-                account_user_id.ok_or(WebauthnError::Ceremony)?
+        let (user_id, credential_id) = match &state {
+            CeremonyState::Authentication(_) if account_user_id.is_none() => {
+                let (user, id) = self
+                    .webauthn
+                    .identify_discoverable_authentication(&credential)
+                    .map_err(|_| WebauthnError::Authentication)?;
+                (user.to_string(), id)
             }
+            CeremonyState::AccountAuthentication(_) => (
+                account_user_id.ok_or(WebauthnError::Ceremony)?,
+                credential.get_credential_id(),
+            ),
             _ => return Err(WebauthnError::Ceremony),
         };
-        let rows = sqlx::query(
-            "SELECT p.id, p.passkey_json FROM passkeys p JOIN users u ON u.id = p.user_id WHERE u.id = ? AND u.disabled_at IS NULL",
-        )
-        .bind(&user_id)
-        .fetch_all(&self.database.pool)
-        .await?;
-        let passkeys = rows
-            .into_iter()
-            .map(|row| {
-                let id: String = row.try_get("id")?;
-                let value: String = row.try_get("passkey_json")?;
-                Ok::<_, WebauthnError>((id, serde_json::from_str::<Passkey>(&value)?))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if passkeys.is_empty() {
-            return Err(WebauthnError::Authentication);
-        }
+        let mut stored = self.load_passkey(&user_id, credential_id).await?;
         let result = match state {
-            CeremonyState::Authentication(state) => {
-                let discoverable_keys = passkeys
-                    .iter()
-                    .map(|(_, passkey)| DiscoverableKey::from(passkey))
-                    .collect::<Vec<_>>();
-                self.webauthn
-                    .finish_discoverable_authentication(&credential, state, &discoverable_keys)
-                    .map_err(|_| WebauthnError::Authentication)?
-            }
+            CeremonyState::Authentication(state) => self
+                .webauthn
+                .finish_discoverable_authentication_v2(&credential, state, &stored.passkey),
             CeremonyState::AccountAuthentication(state) => self
                 .webauthn
-                .finish_passkey_authentication(&credential, &state)
-                .map_err(|_| WebauthnError::Authentication)?,
+                .finish_passkey_authentication(&credential, &state),
             _ => return Err(WebauthnError::Ceremony),
-        };
-        if !result.user_verified() {
-            return Err(WebauthnError::Authentication);
         }
+        .map_err(|_| WebauthnError::Authentication)?;
+        stored.apply_authentication(&result)?;
 
-        let credential_id = result.cred_id().as_ref().to_vec();
-        let (passkey_id, mut passkey) = passkeys
-            .into_iter()
-            .find(|(_, passkey)| passkey.cred_id().as_ref() == credential_id)
-            .ok_or(WebauthnError::Authentication)?;
-        let stored_credential: Credential = passkey.clone().into();
-        if result.counter() > 0 && result.counter() <= stored_credential.counter {
-            return Err(WebauthnError::Authentication);
-        }
-        passkey
-            .update_credential(&result)
-            .ok_or(WebauthnError::Authentication)?;
-        sqlx::query("UPDATE passkeys SET passkey_json = ?, last_used_at = ? WHERE id = ?")
-            .bind(serde_json::to_string(&passkey)?)
-            .bind(unix_now())
-            .bind(passkey_id)
-            .execute(&self.database.pool)
-            .await?;
+        let mut transaction = self.database.pool.begin().await?;
+        stored.save(&mut transaction, &user_id, unix_now()).await?;
         sqlx::query("DELETE FROM login_rate_limits WHERE username_hash = ?")
             .bind(browser_hash)
-            .execute(&self.database.pool)
+            .execute(&mut *transaction)
             .await?;
+        transaction.commit().await?;
         Ok(user_id)
+    }
+
+    async fn load_passkey(
+        &self,
+        user_id: &str,
+        credential_id: &[u8],
+    ) -> Result<StoredPasskey, WebauthnError> {
+        let (id, original_json): (String, String) = sqlx::query_as(
+            "SELECT p.id, p.passkey_json FROM passkeys p JOIN users u ON u.id = p.user_id
+             WHERE p.user_id = ? AND p.credential_id = ? AND u.disabled_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(credential_id)
+        .fetch_optional(&self.database.pool)
+        .await?
+        .ok_or(WebauthnError::Authentication)?;
+        let passkey: Passkey = serde_json::from_str(&original_json)?;
+        if passkey.cred_id() != credential_id {
+            return Err(WebauthnError::Authentication);
+        }
+        Ok(StoredPasskey {
+            id,
+            original_json,
+            passkey,
+        })
     }
 
     async fn load_passkeys(&self, user_id: &str) -> Result<Vec<Passkey>, WebauthnError> {
@@ -878,8 +878,7 @@ mod tests {
         assert!(matches!(replay, Err(WebauthnError::Ceremony)));
     }
 
-    #[tokio::test]
-    async fn account_login_lists_only_that_accounts_legacy_credential() {
+    async fn service_with_legacy_passkey() -> (WebauthnService, &'static str) {
         let database = Database::connect("sqlite::memory:").await.unwrap();
         let service = WebauthnService::new(
             "localhost",
@@ -919,6 +918,12 @@ mod tests {
             .await
             .unwrap();
 
+        (service, user_id)
+    }
+
+    #[tokio::test]
+    async fn account_login_lists_only_that_accounts_legacy_credential() {
+        let (service, user_id) = service_with_legacy_passkey().await;
         let browser_hash = digest("legacy-browser");
         let (ceremony_id, options) = service
             .start_account_authentication("legacy@example.com", &browser_hash)
@@ -944,6 +949,70 @@ mod tests {
                 .consume_login_ceremony(&ceremony_id, &browser_hash)
                 .await,
             Err(WebauthnError::Ceremony)
+        ));
+    }
+
+    #[tokio::test]
+    async fn passkey_use_cannot_overwrite_a_newer_counter() {
+        let (service, user_id) = service_with_legacy_passkey().await;
+        let pool = &service.database.pool;
+        let credential_id = &[1, 2, 3, 4];
+        let stale = service.load_passkey(user_id, credential_id).await.unwrap();
+        sqlx::query("UPDATE passkeys SET passkey_json = json_set(passkey_json, '$.cred.counter', 5), last_used_at = 10 WHERE id = 'key-1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        assert!(matches!(
+            stale.save(&mut connection, user_id, 11).await,
+            Err(WebauthnError::Authentication)
+        ));
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT json_extract(passkey_json, '$.cred.counter'), last_used_at FROM passkeys WHERE id = 'key-1'",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(stored, (5, 10));
+    }
+
+    #[tokio::test]
+    async fn passkey_use_requires_the_same_active_owner_and_credential() {
+        let (service, user_id) = service_with_legacy_passkey().await;
+        let pool = &service.database.pool;
+        let credential_id = &[1, 2, 3, 4];
+        assert!(matches!(
+            service.load_passkey("another-user", credential_id).await,
+            Err(WebauthnError::Authentication)
+        ));
+        assert!(matches!(
+            service.load_passkey(user_id, &[5, 6]).await,
+            Err(WebauthnError::Authentication)
+        ));
+        let before_disable = service.load_passkey(user_id, credential_id).await.unwrap();
+        let before_delete = service.load_passkey(user_id, credential_id).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query("UPDATE users SET disabled_at = 1 WHERE id = ?")
+            .bind(user_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            before_disable.save(&mut connection, user_id, 2).await,
+            Err(WebauthnError::Authentication)
+        ));
+        sqlx::query("UPDATE users SET disabled_at = NULL WHERE id = ?")
+            .bind(user_id)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM passkeys WHERE id = 'key-1'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert!(matches!(
+            before_delete.save(&mut connection, user_id, 3).await,
+            Err(WebauthnError::Authentication)
         ));
     }
 

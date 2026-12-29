@@ -10,7 +10,7 @@ function splitLines(value: string) { return [...new Set(value.split(/\r?\n/).map
 
 export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSaved, onDeleted }: {
   clientBeingEdited: Client | null; groups: Group[]; closeClientForm: () => void;
-  onSaved: (client: CreatedClient) => Promise<void>; onDeleted: () => Promise<void>;
+  onSaved: (client: CreatedClient) => void; onDeleted: () => void;
 }) {
   const clientFormMode = clientBeingEdited ? "edit" : "create";
   const editingClientId = clientBeingEdited?.client_id ?? "";
@@ -27,7 +27,6 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
   const [busy, setBusy] = useState(false);
   const [deletingClientId, setDeletingClientId] = useState("");
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState("");
   const enabledScopes = ["openid", ...scopes.filter((scope) => scope !== "openid")];
   function toggleScope(scope: (typeof AVAILABLE_SCOPES)[number]) {
     setScopes((current) => current.includes(scope)
@@ -91,7 +90,7 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
           ...payload,
         }),
       });
-      await onSaved(client);
+      onSaved(client);
     } catch (saveError) {
       setError(errorMessage(saveError, "save OIDC client"));
     } finally {
@@ -105,29 +104,21 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
     setError("");
     try {
       await api(`/api/admin/clients/${encodeURIComponent(client.client_id)}`, { method: "DELETE" });
-      await onDeleted();
+      onDeleted();
     } catch (removeError) {
       setError(errorMessage(removeError, "remove OIDC client"));
     } finally {
       setDeletingClientId("");
     }
   }
-  async function copyValue(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(label);
-      window.setTimeout(() => setCopied(""), 1600);
-    } catch {
-      setCopied("");
-    }
-  }
-  return <section className="client-editor-panel client-form-page" aria-labelledby="admin-page-title">
+  return <div className="client-editor-panel client-form-page">
       <form className="client-form" onSubmit={saveClient}>
+        {clientBeingEdited && <Credential label="Client ID" value={clientBeingEdited.client_id} />}
         {clientFormMode === "create" && <div className="client-logo-link">
           <img src={appPath("hanko.png")} alt="" />
           <div className="client-logo-link-content">
             <div><strong>Hanko logo</strong><p>Use this public PNG URL when an application asks for a logo.</p></div>
-            <Credential label="Logo URL" value={hankoLogoUrl} copied={copied === "logo"} onCopy={() => copyValue("logo", hankoLogoUrl)} />
+            <Credential label="Logo URL" value={hankoLogoUrl} />
           </div>
         </div>}
         <label className="admin-field"><span>Application name</span><input autoComplete="off" maxLength={120} value={name} onChange={(event) => setName(event.target.value)} placeholder="Jellyfin" required /></label>
@@ -201,5 +192,5 @@ export function ClientEditor({ clientBeingEdited, groups, closeClientForm, onSav
         <p>Permanently delete this client’s settings, pending sign-ins, authorization codes, refresh tokens, and linked-user records. Hanko user accounts will remain, but this application will no longer be able to sign users in through Hanko.</p>
         <button className="client-list-action client-remove-action" type="button" disabled={busy || deletingClientId !== ""} onClick={() => void removeClient(clientBeingEdited)}><Trash2 aria-hidden="true" />{deletingClientId === clientBeingEdited.client_id ? "Removing…" : "Remove client"}</button>
       </section>}
-    </section>;
+    </div>;
 }

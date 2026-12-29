@@ -5,5 +5,7 @@
 *.sqlite-shm
 *.sqlite-wal
 .env
+.env.local
+.env.*.local
 /web/test-results
 /web/playwright-report

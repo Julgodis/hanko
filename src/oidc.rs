@@ -456,7 +456,7 @@ async fn authorize_request(
             return authorization_protocol_error(&input, error.error, &error.description);
         }
     };
-    if prompts.iter().any(|prompt| *prompt == "select_account") {
+    if prompts.contains(&"select_account") {
         return authorization_protocol_error(
             &input,
             "account_selection_required",
@@ -682,7 +682,7 @@ async fn authorize_request_info(
             log_group_access_denial(&client_id, &session.user_id);
             return Err(OAuthError::access_denied());
         }
-        let claims = preview_user_claims(&state, &client_id, &session.user_id, &scopes).await?;
+        let claims = user_claims(&state, &client_id, &session.user_id, &scopes).await?;
         consent_required = force_consent
             || !consent_covers(
                 &state.database.pool,
@@ -1154,15 +1154,17 @@ async fn exchange_authorization_code(
         return Err(OAuthError::invalid_grant());
     }
 
-    issue_tokens_for_authorization_code(
+    issue_tokens(
         state,
         client_id,
         &preview_user_id,
         &scopes,
         auth_time,
-        (!preview_nonce.is_empty()).then_some(preview_nonce.as_str()),
-        &code_hash,
-        requested_redirect_uri,
+        TokenGrant::AuthorizationCode {
+            hash: &code_hash,
+            redirect_uri: requested_redirect_uri,
+            nonce: &preview_nonce,
+        },
     )
     .await
 }
@@ -1230,8 +1232,9 @@ async fn exchange_refresh_token(
         &user_id,
         &scopes,
         auth_time,
-        None,
-        Some(refresh_hash),
+        TokenGrant::RefreshToken {
+            hash: &refresh_hash,
+        },
     )
     .await
 }
@@ -1264,159 +1267,53 @@ async fn revoke_refresh_family(
         .map_err(|_| OAuthError::server_error())
 }
 
+enum TokenGrant<'a> {
+    AuthorizationCode {
+        hash: &'a [u8],
+        redirect_uri: &'a str,
+        nonce: &'a str,
+    },
+    RefreshToken {
+        hash: &'a [u8],
+    },
+}
+
 async fn issue_tokens(
     state: &AppState,
     client_id: &str,
     user_id: &str,
     scopes: &[String],
     auth_time: i64,
-    nonce: Option<&str>,
-    rotate_refresh_hash: Option<Vec<u8>>,
-) -> Result<TokenResponse, OAuthError> {
-    issue_tokens_internal(
-        state,
-        client_id,
-        user_id,
-        scopes,
-        auth_time,
-        nonce,
-        rotate_refresh_hash,
-        None,
-    )
-    .await
-}
-
-async fn issue_tokens_for_authorization_code(
-    state: &AppState,
-    client_id: &str,
-    user_id: &str,
-    scopes: &[String],
-    auth_time: i64,
-    nonce: Option<&str>,
-    code_hash: &[u8],
-    redirect_uri: &str,
-) -> Result<TokenResponse, OAuthError> {
-    issue_tokens_internal(
-        state,
-        client_id,
-        user_id,
-        scopes,
-        auth_time,
-        nonce,
-        None,
-        Some((code_hash, redirect_uri)),
-    )
-    .await
-}
-
-async fn issue_tokens_internal(
-    state: &AppState,
-    client_id: &str,
-    user_id: &str,
-    scopes: &[String],
-    auth_time: i64,
-    nonce: Option<&str>,
-    rotate_refresh_hash: Option<Vec<u8>>,
-    authorization_code: Option<(&[u8], &str)>,
+    grant: TokenGrant<'_>,
 ) -> Result<TokenResponse, OAuthError> {
     let now = unix_now();
-
-    let user = sqlx::query(
-        "SELECT username, display_name, expose_preferred_username, expose_name, email, attributes FROM users WHERE id = ? AND disabled_at IS NULL",
-    )
-    .bind(user_id)
-    .fetch_optional(&state.database.pool)
-    .await
-    .map_err(|_| OAuthError::server_error())?
-    .ok_or_else(OAuthError::invalid_grant)?;
-    let username: String = user
-        .try_get("username")
-        .map_err(|_| OAuthError::server_error())?;
-    let display_name: String = user
-        .try_get("display_name")
-        .map_err(|_| OAuthError::server_error())?;
-    let expose_preferred_username: bool = user
-        .try_get("expose_preferred_username")
-        .map_err(|_| OAuthError::server_error())?;
-    let expose_name: bool = user
-        .try_get("expose_name")
-        .map_err(|_| OAuthError::server_error())?;
-    let email: Option<String> = user
-        .try_get("email")
-        .map_err(|_| OAuthError::server_error())?;
-    let attributes: String = user
-        .try_get("attributes")
-        .map_err(|_| OAuthError::server_error())?;
-    let attributes: Value =
-        serde_json::from_str(&attributes).map_err(|_| OAuthError::server_error())?;
-    let picture = attributes
-        .get("picture")
-        .and_then(Value::as_str)
-        .filter(|picture| !picture.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate::stamp::picture_url(&state.config.issuer(), user_id));
-    let phone_number = attributes.get("phone_number").and_then(Value::as_str);
-    let address = attributes.get("address");
-    let profile_claims = crate::security::oidc_profile_claims(&attributes);
-    let groups = user_groups(state, user_id).await?;
-    let group_custom_claims = group_custom_claims(state, user_id, scopes).await?;
-    let user_custom_claims = user_custom_claims(state, user_id, scopes).await?;
-    let custom_claims = custom_claims(state, client_id, &attributes, scopes).await?;
-
     let scope_string = scopes.join(" ");
-    let access_exp = now + ACCESS_SECONDS;
-    let id_exp = now + ID_SECONDS;
-    let mut access_claims = Map::new();
-    add_standard_claims(
-        &mut access_claims,
-        state,
-        user_id,
-        client_id,
-        now,
-        access_exp,
-        auth_time,
-        "access",
-    );
+    let mut claims = user_claims(state, client_id, user_id, scopes).await?;
+    claims.insert("iss".into(), Value::String(state.config.issuer()));
+    claims.insert("sub".into(), Value::String(user_id.to_owned()));
+    claims.insert("aud".into(), Value::String(client_id.to_owned()));
+    claims.insert("client_id".into(), Value::String(client_id.to_owned()));
+    claims.insert("iat".into(), Value::from(now));
+    claims.insert("auth_time".into(), Value::from(auth_time));
+
+    let mut access_claims = claims.clone();
+    access_claims.insert("exp".into(), Value::from(now + ACCESS_SECONDS));
+    access_claims.insert("jti".into(), Value::String(Uuid::new_v4().to_string()));
+    access_claims.insert("token_use".into(), Value::String("access".to_owned()));
     access_claims.insert("scope".into(), Value::String(scope_string.clone()));
-    add_user_claims(
-        &mut access_claims,
-        scopes,
-        expose_preferred_username.then_some(username.as_str()),
-        expose_name.then_some(display_name.as_str()),
-        &profile_claims,
-        email.as_deref(),
-        Some(picture.as_str()),
-        phone_number,
-        address,
-        &groups,
-    );
-    for (claim, value) in &group_custom_claims {
-        access_claims.insert(claim.clone(), value.clone());
-    }
-    for (claim, value) in &user_custom_claims {
-        access_claims.insert(claim.clone(), value.clone());
-    }
-    for (claim, value) in &custom_claims {
-        access_claims.insert(claim.clone(), value.clone());
-    }
     let access_token = state
         .signing_keys
         .sign(&Value::Object(access_claims))
         .await
         .map_err(|_| OAuthError::server_error())?;
 
-    let mut id_claims = Map::new();
-    add_standard_claims(
-        &mut id_claims,
-        state,
-        user_id,
-        client_id,
-        now,
-        id_exp,
-        auth_time,
-        "id",
-    );
-    if let Some(nonce) = nonce {
+    let mut id_claims = claims;
+    id_claims.insert("exp".into(), Value::from(now + ID_SECONDS));
+    id_claims.insert("jti".into(), Value::String(Uuid::new_v4().to_string()));
+    id_claims.insert("token_use".into(), Value::String("id".to_owned()));
+    if let TokenGrant::AuthorizationCode { nonce, .. } = grant
+        && !nonce.is_empty()
+    {
         id_claims.insert("nonce".into(), Value::String(nonce.to_owned()));
     }
     let at_hash = Sha256::digest(access_token.as_bytes());
@@ -1424,27 +1321,6 @@ async fn issue_tokens_internal(
         "at_hash".into(),
         Value::String(URL_SAFE_NO_PAD.encode(&at_hash[..16])),
     );
-    add_user_claims(
-        &mut id_claims,
-        scopes,
-        expose_preferred_username.then_some(username.as_str()),
-        expose_name.then_some(display_name.as_str()),
-        &profile_claims,
-        email.as_deref(),
-        Some(picture.as_str()),
-        phone_number,
-        address,
-        &groups,
-    );
-    for (claim, value) in group_custom_claims {
-        id_claims.insert(claim, value);
-    }
-    for (claim, value) in user_custom_claims {
-        id_claims.insert(claim, value);
-    }
-    for (claim, value) in custom_claims {
-        id_claims.insert(claim, value);
-    }
     let id_token = state
         .signing_keys
         .sign(&Value::Object(id_claims))
@@ -1462,7 +1338,12 @@ async fn issue_tokens_internal(
         .begin()
         .await
         .map_err(|_| OAuthError::server_error())?;
-    if let Some((code_hash, redirect_uri)) = authorization_code {
+    if let TokenGrant::AuthorizationCode {
+        hash: code_hash,
+        redirect_uri,
+        nonce,
+    } = grant
+    {
         // Consume the code in the same SQLite write transaction that creates
         // its initial refresh family. Consent revocation either deletes the
         // code first, or waits for this transaction and then revokes the new
@@ -1494,17 +1375,17 @@ async fn issue_tokens_internal(
         if code_user_id != user_id
             || code_scopes.as_slice() != scopes
             || code_auth_time != auth_time
-            || code_nonce.as_str() != nonce.unwrap_or("")
+            || code_nonce != nonce
         {
             return Err(OAuthError::invalid_grant());
         }
     }
-    let refresh_family_id = if let Some(refresh_hash) = rotate_refresh_hash {
+    let refresh_family_id = if let TokenGrant::RefreshToken { hash: refresh_hash } = grant {
         // Make this the transaction's first statement: SQLite serializes writers
         // here, so replay checks cannot race a successor insertion.
         let consumed = sqlx::query("UPDATE refresh_tokens SET consumed_at = ? WHERE token_hash = ? AND client_id = ? AND consumed_at IS NULL AND expires_at > ? AND family_id IN (SELECT family_id FROM refresh_token_families WHERE revoked_at IS NULL AND expires_at > ?) RETURNING family_id")
             .bind(now)
-            .bind(&refresh_hash)
+            .bind(refresh_hash)
             .bind(client_id)
             .bind(now)
             .bind(now)
@@ -1527,7 +1408,7 @@ async fn issue_tokens_internal(
             Some(family_id)
         } else {
             let replay = sqlx::query("SELECT rt.family_id, rt.consumed_at, f.expires_at AS family_expires_at FROM refresh_tokens rt JOIN refresh_token_families f ON f.family_id = rt.family_id WHERE rt.token_hash = ? AND rt.client_id = ?")
-                .bind(&refresh_hash)
+                .bind(refresh_hash)
                 .bind(client_id)
                 .fetch_optional(&mut *transaction)
                 .await
@@ -1658,15 +1539,7 @@ async fn userinfo(
         if expose_preferred_username {
             result.insert("preferred_username".into(), Value::String(username));
         }
-        for claim in [
-            "profile",
-            "given_name",
-            "family_name",
-            "nickname",
-            "website",
-            "locale",
-            "zoneinfo",
-        ] {
+        for claim in crate::security::PROFILE_ATTRIBUTES {
             if let Some(value) = claims.additional.get(claim) {
                 result.insert(claim.to_owned(), value.clone());
             }
@@ -1675,70 +1548,38 @@ async fn userinfo(
     if scopes
         .iter()
         .any(|scope| matches!(*scope, "profile" | "picture"))
+        && let Some(picture) = claims.additional.get("picture")
     {
-        if let Some(picture) = claims.additional.get("picture") {
-            result.insert("picture".into(), picture.clone());
-        }
+        result.insert("picture".into(), picture.clone());
     }
-    if scopes.contains(&"email") {
-        if let Some(email) = email {
-            result.insert("email".into(), Value::String(email));
-            result.insert("email_verified".into(), Value::Bool(false));
-        }
+    if scopes.contains(&"email")
+        && let Some(email) = email
+    {
+        result.insert("email".into(), Value::String(email));
+        result.insert("email_verified".into(), Value::Bool(false));
     }
-    if scopes.contains(&"address") {
-        if let Some(address) = claims.additional.get("address") {
-            result.insert("address".into(), address.clone());
-        }
+    if scopes.contains(&"address")
+        && let Some(address) = claims.additional.get("address")
+    {
+        result.insert("address".into(), address.clone());
     }
-    if scopes.contains(&"phone") {
-        if let Some(phone_number) = claims.additional.get("phone_number") {
-            result.insert("phone_number".into(), phone_number.clone());
-            result.insert("phone_number_verified".into(), Value::Bool(false));
-        }
+    if scopes.contains(&"phone")
+        && let Some(phone_number) = claims.additional.get("phone_number")
+    {
+        result.insert("phone_number".into(), phone_number.clone());
+        result.insert("phone_number_verified".into(), Value::Bool(false));
     }
-    if scopes.contains(&"groups") {
-        if let Some(groups) = claims.additional.get("groups") {
-            result.insert("groups".into(), groups.clone());
-        }
+    if scopes.contains(&"groups")
+        && let Some(groups) = claims.additional.get("groups")
+    {
+        result.insert("groups".into(), groups.clone());
     }
-    for (claim, value) in claims.additional {
-        if !matches!(
-            claim.as_str(),
-            "groups"
-                | "iss"
-                | "sub"
-                | "aud"
-                | "exp"
-                | "nbf"
-                | "iat"
-                | "jti"
-                | "auth_time"
-                | "nonce"
-                | "azp"
-                | "at_hash"
-                | "client_id"
-                | "token_use"
-                | "scope"
-                | "name"
-                | "preferred_username"
-                | "profile"
-                | "given_name"
-                | "family_name"
-                | "nickname"
-                | "website"
-                | "locale"
-                | "zoneinfo"
-                | "email"
-                | "email_verified"
-                | "picture"
-                | "address"
-                | "phone_number"
-                | "phone_number_verified"
-        ) {
-            result.insert(claim, value);
-        }
-    }
+    result.extend(
+        claims
+            .additional
+            .into_iter()
+            .filter(|(claim, _)| valid_custom_claim_name(claim)),
+    );
     Ok(Json(Value::Object(result)))
 }
 
@@ -1781,20 +1622,18 @@ async fn end_session(
     if let Some(session) = load_session(&headers, &state.database)
         .await
         .map_err(|_| OAuthError::server_error())?
-    {
-        if session.user_id
+        && session.user_id
             == claims
                 .get("sub")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-        {
-            sqlx::query("DELETE FROM sessions WHERE session_hash = ?")
-                .bind(&session.session_hash)
-                .execute(&state.database.pool)
-                .await
-                .map_err(|_| OAuthError::server_error())?;
-            matched_session = true;
-        }
+    {
+        sqlx::query("DELETE FROM sessions WHERE session_hash = ?")
+            .bind(&session.session_hash)
+            .execute(&state.database.pool)
+            .await
+            .map_err(|_| OAuthError::server_error())?;
+        matched_session = true;
     }
     let mut response = if let Some(uri) = input.post_logout_redirect_uri {
         let mut url = Url::parse(&uri)
@@ -2169,75 +2008,132 @@ async fn user_groups(state: &AppState, user_id: &str) -> Result<Vec<String>, OAu
         .map_err(|_| OAuthError::server_error())
 }
 
-async fn preview_user_claims(
+pub(crate) fn valid_custom_claim_name(value: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "iss",
+        "sub",
+        "aud",
+        "exp",
+        "nbf",
+        "iat",
+        "jti",
+        "auth_time",
+        "nonce",
+        "azp",
+        "at_hash",
+        "client_id",
+        "token_use",
+        "scope",
+        "name",
+        "preferred_username",
+        "email",
+        "email_verified",
+        "picture",
+        "address",
+        "phone_number",
+        "phone_number_verified",
+        "groups",
+    ];
+    !value.is_empty()
+        && value.len() <= 100
+        && !RESERVED.contains(&value)
+        && !crate::security::PROFILE_ATTRIBUTES.contains(&value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+#[derive(Default, sqlx::FromRow)]
+struct UserProfile {
+    username: Option<String>,
+    display_name: Option<String>,
+    email: Option<String>,
+    attributes: Value,
+}
+
+impl UserProfile {
+    fn scoped_claims(&self, scopes: &[String], issuer: &str, user_id: &str) -> Map<String, Value> {
+        let has_scope = |name: &str| scopes.iter().any(|scope| scope == name);
+        let mut claims = Map::new();
+        if has_scope("profile") {
+            if let Some(name) = &self.display_name {
+                claims.insert("name".into(), Value::String(name.clone()));
+            }
+            if let Some(username) = &self.username {
+                claims.insert("preferred_username".into(), Value::String(username.clone()));
+            }
+            claims.extend(crate::security::profile_attributes(&self.attributes));
+        }
+        if has_scope("profile") || has_scope("picture") {
+            let picture = self
+                .attributes
+                .get("picture")
+                .and_then(Value::as_str)
+                .filter(|url| !url.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::stamp::picture_url(issuer, user_id));
+            claims.insert("picture".into(), Value::String(picture));
+        }
+        if has_scope("email")
+            && let Some(email) = &self.email
+        {
+            claims.insert("email".into(), Value::String(email.clone()));
+            claims.insert("email_verified".into(), Value::Bool(false));
+        }
+        if has_scope("address")
+            && let Some(address) = self.attributes.get("address").and_then(Value::as_object)
+            && !address.is_empty()
+        {
+            claims.insert("address".into(), Value::Object(address.clone()));
+        }
+        if has_scope("phone")
+            && let Some(phone) = self.attributes.get("phone_number").and_then(Value::as_str)
+        {
+            claims.insert("phone_number".into(), Value::String(phone.to_owned()));
+            claims.insert("phone_number_verified".into(), Value::Bool(false));
+        }
+        claims
+    }
+}
+
+// Consent and token issuance must apply the same scope and visibility rules.
+async fn user_claims(
     state: &AppState,
     client_id: &str,
     user_id: &str,
     scopes: &[String],
 ) -> Result<Map<String, Value>, OAuthError> {
-    let user = sqlx::query(
-        "SELECT username, display_name, expose_preferred_username, expose_name, email, attributes FROM users WHERE id = ? AND disabled_at IS NULL",
+    let profile = sqlx::query_as::<_, UserProfile>(
+        "SELECT CASE WHEN expose_preferred_username THEN username END AS username,
+                CASE WHEN expose_name THEN display_name END AS display_name,
+                email, attributes
+         FROM users WHERE id = ? AND disabled_at IS NULL",
     )
     .bind(user_id)
     .fetch_optional(&state.database.pool)
     .await
     .map_err(|_| OAuthError::server_error())?
     .ok_or_else(OAuthError::invalid_grant)?;
-    let username: String = user
-        .try_get("username")
-        .map_err(|_| OAuthError::server_error())?;
-    let display_name: String = user
-        .try_get("display_name")
-        .map_err(|_| OAuthError::server_error())?;
-    let expose_preferred_username: bool = user
-        .try_get("expose_preferred_username")
-        .map_err(|_| OAuthError::server_error())?;
-    let expose_name: bool = user
-        .try_get("expose_name")
-        .map_err(|_| OAuthError::server_error())?;
-    let email: Option<String> = user
-        .try_get("email")
-        .map_err(|_| OAuthError::server_error())?;
-    let attributes: String = user
-        .try_get("attributes")
-        .map_err(|_| OAuthError::server_error())?;
-    let attributes: Value =
-        serde_json::from_str(&attributes).map_err(|_| OAuthError::server_error())?;
-    let picture = attributes
-        .get("picture")
-        .and_then(Value::as_str)
-        .filter(|picture| !picture.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate::stamp::picture_url(&state.config.issuer(), user_id));
-    let phone_number = attributes.get("phone_number").and_then(Value::as_str);
-    let address = attributes.get("address");
-    let profile_claims = crate::security::oidc_profile_claims(&attributes);
-    let groups = user_groups(state, user_id).await?;
-    let group_custom_claims = group_custom_claims(state, user_id, scopes).await?;
-    let user_custom_claims = user_custom_claims(state, user_id, scopes).await?;
+    let mut claims = profile.scoped_claims(scopes, &state.config.issuer(), user_id);
+    if scopes.iter().any(|scope| scope == "groups") {
+        claims.insert(
+            "groups".into(),
+            Value::from(user_groups(state, user_id).await?),
+        );
+    }
 
-    let mut claims = Map::new();
-    add_user_claims(
-        &mut claims,
-        scopes,
-        expose_preferred_username.then_some(username.as_str()),
-        expose_name.then_some(display_name.as_str()),
-        &profile_claims,
-        email.as_deref(),
-        Some(picture.as_str()),
-        phone_number,
-        address,
-        &groups,
+    // Apply the same restrictions to stored mappings as to new admin writes.
+    // More specific mappings take precedence over group defaults.
+    let groups = group_custom_claims(state, user_id, scopes).await?;
+    let user = user_custom_claims(state, user_id, scopes).await?;
+    let client = custom_claims(state, client_id, &profile.attributes, scopes).await?;
+    claims.extend(
+        groups
+            .into_iter()
+            .chain(user)
+            .chain(client)
+            .filter(|(name, _)| valid_custom_claim_name(name)),
     );
-    for (claim, value) in group_custom_claims {
-        claims.insert(claim, value);
-    }
-    for (claim, value) in user_custom_claims {
-        claims.insert(claim, value);
-    }
-    for (claim, value) in custom_claims(state, client_id, &attributes, scopes).await? {
-        claims.insert(claim, value);
-    }
     Ok(claims)
 }
 
@@ -2257,25 +2153,6 @@ async fn custom_claims(
         let name: String = row
             .try_get("claim_name")
             .map_err(|_| OAuthError::server_error())?;
-        if matches!(
-            name.as_str(),
-            "name"
-                | "preferred_username"
-                | "profile"
-                | "given_name"
-                | "family_name"
-                | "nickname"
-                | "website"
-                | "locale"
-                | "zoneinfo"
-                | "picture"
-                | "address"
-                | "email_verified"
-                | "phone_number"
-                | "phone_number_verified"
-        ) {
-            continue;
-        }
         let path: String = row
             .try_get("user_attribute_path")
             .map_err(|_| OAuthError::server_error())?;
@@ -2392,103 +2269,6 @@ async fn user_custom_claims(
         claims.insert(claim_name, value);
     }
     Ok(claims)
-}
-
-fn add_standard_claims(
-    claims: &mut Map<String, Value>,
-    state: &AppState,
-    user_id: &str,
-    client_id: &str,
-    now: i64,
-    exp: i64,
-    auth_time: i64,
-    token_use: &str,
-) {
-    claims.insert("iss".into(), Value::String(state.config.issuer()));
-    claims.insert("sub".into(), Value::String(user_id.to_owned()));
-    claims.insert("aud".into(), Value::String(client_id.to_owned()));
-    claims.insert("client_id".into(), Value::String(client_id.to_owned()));
-    claims.insert("iat".into(), Value::from(now));
-    claims.insert("exp".into(), Value::from(exp));
-    claims.insert("auth_time".into(), Value::from(auth_time));
-    claims.insert("jti".into(), Value::String(Uuid::new_v4().to_string()));
-    claims.insert("token_use".into(), Value::String(token_use.to_owned()));
-}
-
-fn add_user_claims(
-    claims: &mut Map<String, Value>,
-    scopes: &[String],
-    username: Option<&str>,
-    display_name: Option<&str>,
-    profile_claims: &Value,
-    email: Option<&str>,
-    picture: Option<&str>,
-    phone_number: Option<&str>,
-    address: Option<&Value>,
-    groups: &[String],
-) {
-    if scopes.iter().any(|scope| scope == "profile") {
-        if let Some(display_name) = display_name {
-            claims.insert("name".into(), Value::String(display_name.to_owned()));
-        }
-        if let Some(username) = username {
-            claims.insert(
-                "preferred_username".into(),
-                Value::String(username.to_owned()),
-            );
-        }
-        for claim in [
-            "profile",
-            "given_name",
-            "family_name",
-            "nickname",
-            "website",
-            "locale",
-            "zoneinfo",
-        ] {
-            if let Some(value) = profile_claims.get(claim) {
-                claims.insert(claim.to_owned(), value.clone());
-            }
-        }
-    }
-    if scopes.iter().any(|scope| scope == "email") {
-        if let Some(email) = email {
-            claims.insert("email".into(), Value::String(email.to_owned()));
-            claims.insert("email_verified".into(), Value::Bool(false));
-        }
-    }
-    if scopes
-        .iter()
-        .any(|scope| matches!(scope.as_str(), "profile" | "picture"))
-    {
-        if let Some(picture) = picture {
-            claims.insert("picture".into(), Value::String(picture.to_owned()));
-        }
-    }
-    if scopes.iter().any(|scope| scope == "groups") {
-        claims.insert(
-            "groups".into(),
-            serde_json::to_value(groups).unwrap_or(Value::Array(vec![])),
-        );
-    }
-    if scopes.iter().any(|scope| scope == "address") {
-        if let Some(address) = address.filter(|address| {
-            address
-                .as_object()
-                .is_some_and(|address| !address.is_empty())
-        }) {
-            claims.insert("address".into(), address.clone());
-        }
-    }
-    if scopes.iter().any(|scope| scope == "phone") {
-        if let Some(phone_number) = phone_number {
-            claims.insert(
-                "phone_number".into(),
-                Value::String(phone_number.to_owned()),
-            );
-            claims.insert("phone_number_verified".into(), Value::Bool(false));
-        }
-    }
 }
 
 async fn verify_access_token(state: &AppState, token: &str) -> Result<AccessClaims, OAuthError> {
@@ -2663,36 +2443,61 @@ mod tests {
     #[test]
     fn profile_claims_are_independently_optional() {
         let scopes = vec!["openid".to_owned(), "profile".to_owned()];
-        let mut claims = Map::new();
-        add_user_claims(
-            &mut claims,
-            &scopes,
-            None,
-            None,
-            &Value::Null,
-            None,
-            None,
-            None,
-            None,
-            &[],
-        );
+        let mut profile = UserProfile::default();
+        let claims = profile.scoped_claims(&scopes, "https://id.example", "user");
         assert!(claims.get("name").is_none());
         assert!(claims.get("preferred_username").is_none());
 
-        add_user_claims(
-            &mut claims,
-            &scopes,
-            Some("alice"),
-            None,
-            &Value::Null,
-            None,
-            None,
-            None,
-            None,
-            &[],
-        );
+        profile.username = Some("alice".to_owned());
+        let claims = profile.scoped_claims(&scopes, "https://id.example", "user");
         assert_eq!(claims["preferred_username"], "alice");
         assert!(claims.get("name").is_none());
+    }
+
+    #[test]
+    fn individual_scopes_return_only_their_own_profile_fields() {
+        let profile = UserProfile {
+            username: Some("alice".into()),
+            display_name: Some("Alice".into()),
+            email: Some("alice@example.test".into()),
+            attributes: serde_json::json!({
+                "picture": "https://example.test/avatar",
+                "given_name": "Alice",
+                "nickname": "",
+                "phone_number": "12345",
+                "address": {"locality": "Stockholm"},
+                "app_roles": {"other": ["admin"]}
+            }),
+        };
+        for (scope, expected) in [
+            ("openid", serde_json::json!({})),
+            (
+                "profile",
+                serde_json::json!({
+                    "preferred_username": "alice", "name": "Alice", "given_name": "Alice",
+                    "picture": "https://example.test/avatar"
+                }),
+            ),
+            (
+                "picture",
+                serde_json::json!({"picture": "https://example.test/avatar"}),
+            ),
+            (
+                "email",
+                serde_json::json!({"email": "alice@example.test", "email_verified": false}),
+            ),
+            (
+                "address",
+                serde_json::json!({"address": {"locality": "Stockholm"}}),
+            ),
+            (
+                "phone",
+                serde_json::json!({"phone_number": "12345", "phone_number_verified": false}),
+            ),
+        ] {
+            let claims = profile.scoped_claims(&[scope.into()], "https://id.example", "user");
+            assert_eq!(Value::Object(claims), expected, "{scope}");
+        }
     }
 
     #[test]
@@ -2875,6 +2680,119 @@ mod tests {
         (client_id, secret)
     }
 
+    async fn issue_test_tokens(
+        state: &AppState,
+        client_id: &str,
+        user_id: &str,
+        scopes: &[String],
+    ) -> TokenResponse {
+        let hash = digest(&crate::security::random_secret());
+        let redirect_uri = "https://client.example/callback?from=provider";
+        let now = unix_now();
+        sqlx::query("INSERT INTO authorization_codes (code_hash, client_id, user_id, redirect_uri, scopes, nonce, created_at, expires_at, auth_time) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)")
+            .bind(&hash)
+            .bind(client_id)
+            .bind(user_id)
+            .bind(redirect_uri)
+            .bind(sqlx::types::Json(scopes))
+            .bind(now)
+            .bind(now + CODE_SECONDS)
+            .bind(now)
+            .execute(&state.database.pool)
+            .await
+            .unwrap();
+        issue_tokens(
+            state,
+            client_id,
+            user_id,
+            scopes,
+            now,
+            TokenGrant::AuthorizationCode {
+                hash: &hash,
+                redirect_uri,
+                nonce: "",
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stored_mappings_respect_private_fields_and_reserved_claims() {
+        let (state, user_id, client_id) = oidc_test_state().await;
+        let pool = &state.database.pool;
+        sqlx::query("UPDATE users SET expose_preferred_username = 0, expose_name = 0 WHERE id = ?")
+            .bind(&user_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        // Cover older saved mappings independently of today's admin input validation.
+        for name in ["name", "preferred_username", "iss", "nonce"] {
+            sqlx::query("INSERT INTO user_claim_mappings (user_id, claim_name, claim_value, required_scope) VALUES (?, ?, 'true', 'openid')")
+                .bind(&user_id)
+                .bind(name)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO client_claim_mappings (client_id, claim_name, user_attribute_path, required_scope) VALUES (?, 'email', '/department', 'openid')")
+            .bind(&client_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('g', 'team', 'Team', 0)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) VALUES (?, 'g', 0)")
+            .bind(&user_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO group_claim_mappings (group_id, claim_name, claim_value, required_scope) VALUES ('g', 'sub', 'true', 'openid'), ('g', 'member', 'true', 'profile')")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let scopes = ["openid".to_owned(), "profile".to_owned()];
+        assert!(
+            user_claims(&state, &client_id, &user_id, &scopes[..1])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut preview = user_claims(&state, &client_id, &user_id, &scopes)
+            .await
+            .unwrap();
+        assert_eq!(preview["member"], true);
+        assert_eq!(preview["department"], "engineering");
+        assert!(preview.contains_key("picture"));
+        assert_eq!(preview.len(), 3);
+
+        let tokens = issue_test_tokens(&state, &client_id, &user_id, &scopes).await;
+        let (id, _) = verify_id_token_hint(&state, &tokens.id_token)
+            .await
+            .unwrap();
+        let access = verify_access_token(&state, &tokens.access_token)
+            .await
+            .unwrap();
+        assert_eq!(id["iss"], state.config.issuer());
+        assert_eq!(id["sub"], user_id);
+        assert_eq!(access.sub, user_id);
+        for name in ["name", "preferred_username", "email", "nonce", "groups"] {
+            assert!(id.get(name).is_none(), "{name}");
+            assert!(!access.additional.contains_key(name), "{name}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", tokens.access_token).parse().unwrap(),
+        );
+        let Json(info) = userinfo(State(state), headers).await.unwrap();
+        preview.insert("sub".into(), Value::String(user_id));
+        assert_eq!(info, Value::Object(preview));
+    }
+
     async fn issue_test_refresh_token(state: &AppState, user_id: &str, client_id: &str) -> String {
         sqlx::query(
             "INSERT OR IGNORE INTO client_scopes (client_id, scope) VALUES (?, 'offline_access')",
@@ -2883,17 +2801,13 @@ mod tests {
         .execute(&state.database.pool)
         .await
         .unwrap();
-        issue_tokens(
+        issue_test_tokens(
             state,
             client_id,
             user_id,
             &["openid".to_owned(), "offline_access".to_owned()],
-            unix_now(),
-            None,
-            None,
         )
         .await
-        .unwrap()
         .refresh_token
         .unwrap()
     }
@@ -3360,6 +3274,8 @@ mod tests {
         let info: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(info["client_name"], "Test Client");
         assert_eq!(info["scopes"].as_array().unwrap().len(), 4);
+        let preview = info["claims"].as_object().unwrap();
+        assert_eq!(preview["department"], "engineering");
 
         let continue_body = serde_json::json!({ "request_id": request_id }).to_string();
         let response = app
@@ -3433,6 +3349,17 @@ mod tests {
         assert_eq!(id_client, client_id);
         assert_eq!(id_claims["nonce"], "nonce-value-73");
         assert_eq!(id_claims["at_hash"].as_str().unwrap().len(), 22);
+        let access = verify_access_token(&state, tokens["access_token"].as_str().unwrap())
+            .await
+            .unwrap();
+        for (name, value) in preview {
+            assert_eq!(id_claims.get(name), Some(value), "{name}");
+            assert_eq!(access.additional.get(name), Some(value), "{name}");
+        }
+        assert_ne!(id_claims["jti"], access.additional["jti"]);
+        assert!(id_claims.get("scope").is_none());
+        assert!(!access.additional.contains_key("nonce"));
+        assert!(!access.additional.contains_key("at_hash"));
 
         let response = app
             .clone()
@@ -3459,6 +3386,9 @@ mod tests {
         assert_eq!(userinfo["email"], "alice@example.test");
         assert_eq!(userinfo["department"], "engineering");
         assert!(userinfo.get("jti").is_none());
+        let mut expected = preview.clone();
+        expected.insert("sub".into(), Value::String(user_id));
+        assert_eq!(userinfo, Value::Object(expected));
 
         let replay = app.oneshot(token_request(verifier)).await.unwrap();
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
@@ -4105,17 +4035,8 @@ mod tests {
         let victim_session = create_session(&state.database, &victim_id, false, unix_now())
             .await
             .unwrap();
-        let other_tokens = issue_tokens(
-            &state,
-            &client_id,
-            &other_id,
-            &["openid".to_owned()],
-            unix_now(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let other_tokens =
+            issue_test_tokens(&state, &client_id, &other_id, &["openid".to_owned()]).await;
         let logout_uri = |hint: &str| {
             let mut url = Url::parse("http://localhost:3000/logout").unwrap();
             url.query_pairs_mut().append_pair("id_token_hint", hint);
@@ -4195,17 +4116,8 @@ mod tests {
                 .is_none()
         );
 
-        let matching_tokens = issue_tokens(
-            &state,
-            &client_id,
-            &victim_id,
-            &["openid".to_owned()],
-            unix_now(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let matching_tokens =
+            issue_test_tokens(&state, &client_id, &victim_id, &["openid".to_owned()]).await;
         let matching = app
             .clone()
             .oneshot(
@@ -4321,17 +4233,7 @@ mod tests {
         let session = create_session(&state.database, &user_id, false, unix_now())
             .await
             .unwrap();
-        let tokens = issue_tokens(
-            &state,
-            &client_id,
-            &user_id,
-            &["openid".into()],
-            unix_now(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let tokens = issue_test_tokens(&state, &client_id, &user_id, &["openid".into()]).await;
         let old_kid = state.signing_keys.active_kid().await.unwrap();
         state.signing_keys.rotate(unix_now()).await.unwrap();
         sqlx::query("UPDATE signing_keys SET retire_after = ? WHERE kid = ?")

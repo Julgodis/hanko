@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, Mail, Plus } from "lucide-react";
 import { PrivateValue } from "../components/PrivacyMode";
-import { Credential } from "./Credential";
+import { Credential, useCopy } from "./Credential";
 import { api, json, errorMessage } from "../lib/utils";
 import type { Group, CreatedInvitation } from "../lib/apiTypes";
-const EXPIRY_UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 60 * 60, days: 24 * 60 * 60, years: 365 * 24 * 60 * 60 } as const;
+import { EXPIRY_UNIT_SECONDS } from "../lib/directory";
+
 type ExpiryUnit = keyof typeof EXPIRY_UNIT_SECONDS;
 function invitationMessage(invitation: CreatedInvitation) {
   const subject = "Your Hanko invite";
@@ -17,13 +18,34 @@ function invitationMessage(invitation: CreatedInvitation) {
   return { expiry, emailHref, text: `${subject}\n\n${body}` };
 }
 
-export function InvitationEditor({ groups, previewReady, closeUserForm, onCreated }: {
-  groups: Group[]; previewReady: boolean; closeUserForm: () => void; onCreated: () => Promise<void>;
+function InviteReady({ createdInvitation, onAnother }: { createdInvitation: CreatedInvitation; onAnother: () => void }) {
+  const panel = useRef<HTMLElement>(null);
+  const messageCopy = useCopy();
+  const message = invitationMessage(createdInvitation);
+  useEffect(() => { panel.current?.focus(); }, []);
+
+  return <section className="created-client" ref={panel} tabIndex={-1} aria-labelledby="invite-created-title">
+    <div className="created-title"><span><Check aria-hidden="true" /></span><div><h2 id="invite-created-title">Invite link ready</h2><p>Anyone with this link can join until it expires or reaches its user limit.</p></div></div>
+    <Credential label="Invite link" detail={<PrivateValue>{createdInvitation.label}</PrivateValue>} value={createdInvitation.enrollment_url} />
+    <details className="invitation-preview">
+      <summary>Preview invitation message</summary>
+      <p className="invitation-message">{message.text}</p>
+      <button type="button" className="secondary-action invitation-handoff-action" onClick={() => messageCopy.copy(message.text)}>
+        {messageCopy.state === "copied" ? <><Check aria-hidden="true" />Message copied</> : <><Copy aria-hidden="true" />Copy message</>}
+      </button>
+      {messageCopy.state === "failed" && <p className="created-footnote" role="alert">Select the message above and copy it manually.</p>}
+    </details>
+    {createdInvitation.email && <a className="secondary-action invitation-handoff-action" href={message.emailHref}><Mail aria-hidden="true" />Email this invite</a>}
+    <p className="created-footnote">Expires {message.expiry}. The link is shown only now, so copy it before leaving this page.</p>
+    <button className="client-list-action create-another-invite" type="button" onClick={onAnother}><Plus aria-hidden="true" /> Create another invite</button>
+  </section>;
+}
+
+export function InvitationEditor({ groups, previewReady, closeUserForm }: {
+  groups: Group[]; previewReady: boolean; closeUserForm: () => void;
 }) {
   const [adminActionBusy, setAdminActionBusy] = useState(false);
   const [adminActionMessage, setAdminActionMessage] = useState("");
-  const [copied, setCopied] = useState("");
-  function openCreateUser() { setCreatedInvitation(null); setCopied(""); setAdminActionMessage(""); }
   const [invitationLabel, setInvitationLabel] = useState("");
   const [invitationEmail, setInvitationEmail] = useState("");
   const [invitationMaxUses, setInvitationMaxUses] = useState("1");
@@ -41,9 +63,8 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
     label: "Studio team",
     email: "person@example.com",
     enrollment_url: "https://id.example.com/enroll/sample-invite-token",
-    expires_at: 1_793_109_600,
+    expires_at: Math.floor(Date.now() / 1000) + 900,
   } : null);
-  const message = createdInvitation && invitationMessage(createdInvitation);
   async function createInvitation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAdminActionBusy(true);
@@ -69,56 +90,45 @@ export function InvitationEditor({ groups, previewReady, closeUserForm, onCreate
       setInvitationExpiry("15");
       setInvitationExpiryUnit("minutes");
       setUserGroups([]);
-      await onCreated();
     } catch (createError) {
       setAdminActionMessage(errorMessage(createError, "create invitation"));
     } finally {
       setAdminActionBusy(false);
     }
   }
-  async function copyValue(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(label);
-      window.setTimeout(() => setCopied(""), 1600);
-    } catch {
-      setCopied(`${label}-failed`);
-    }
+  if (createdInvitation) {
+    return <InviteReady createdInvitation={createdInvitation} onAnother={() => setCreatedInvitation(null)} />;
   }
-  return <>
-      {createdInvitation && message ? <section className="created-client" role="status">
-        <div className="created-title"><span><Check aria-hidden="true" /></span><div><h2>Invite link ready</h2><p>Anyone with this link can join until it expires or reaches its user limit.</p></div></div>
-        <Credential label={<>Invite link · <PrivateValue>{createdInvitation.label}</PrivateValue></>} value={createdInvitation.enrollment_url} copied={copied === "invitation"} onCopy={() => copyValue("invitation", createdInvitation.enrollment_url)} />
-        <details className="invitation-preview">
-          <summary>Preview invitation message</summary>
-          <p className="invitation-message">{message.text}</p>
-          <button type="button" className="secondary-action invitation-handoff-action" onClick={() => copyValue("message", message.text)}>
-            {copied === "message" ? <><Check aria-hidden="true" />Message copied</> : <><Copy aria-hidden="true" />Copy message</>}
-          </button>
-          {copied === "message-failed" && <p className="created-footnote">Select the message above and copy it manually.</p>}
-        </details>
-        {createdInvitation.email && <a className="secondary-action invitation-handoff-action" href={message.emailHref}><Mail aria-hidden="true" />Email this invite</a>}
-        <p className="created-footnote">Expires {message.expiry}. The link is shown only now, so copy it before leaving this page.</p>
-        <button className="client-list-action create-another-invite" type="button" onClick={openCreateUser}><Plus aria-hidden="true" /> Create another invite</button>
-      </section> : <form className="client-form admin-create-form user-create-page" onSubmit={createInvitation}>
-              <label className="admin-field"><span>Admin-only user label</span><input autoComplete="off" maxLength={80} value={invitationLabel} onChange={(event) => setInvitationLabel(event.target.value)} placeholder="Community event" required /><small>This label appears only in the administrator’s user list.</small></label>
-              <label className="admin-field"><span>Email recipient <em>Optional</em></span><input type="email" autoComplete="email" maxLength={320} value={invitationEmail} onChange={(event) => setInvitationEmail(event.target.value)} placeholder="person@example.com" /><small>Add an address to make this a one-use email invitation. You can open a prefilled email after creating it.</small></label>
-              <div className="invitation-settings">
-                <label className="admin-field"><span>User limit</span><input type="number" min={1} max={500} value={effectiveMaxUses} onChange={(event) => setInvitationMaxUses(event.target.value)} disabled={Boolean(email)} required /><small>{email ? "Email invitations are limited to one user." : "How many accounts can use this link?"}</small></label>
-                <div className="invitation-expiry-setting">
-                  <div className="invitation-expiry-fields">
-                    <label className="admin-field">
-                      <span>Link expires in</span>
-                      <input type="number" min={1} max={maxExpiry} value={invitationExpiry} onChange={(event) => setInvitationExpiry(event.target.value)} aria-invalid={!validExpiry} aria-describedby="invitation-expiry-range" required />
-                    </label>
-                    <label className="admin-field"><span>Unit</span><select value={invitationExpiryUnit} onChange={(event) => setInvitationExpiryUnit(event.target.value as ExpiryUnit)}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="years">Years</option></select></label>
-                  </div>
-                  <small id="invitation-expiry-range" aria-live="polite">{validExpiry ? `Range: ${expiryRange}.` : `Enter ${expiryRange}.`}</small>
-                </div>
-              </div>
-              {groups.length > 0 && <fieldset className="admin-options"><legend>Groups <em>Optional</em></legend><div className="admin-choice-grid">{groups.map((group) => <label className="admin-check" key={group.id}><input type="checkbox" checked={userGroups.includes(group.name)} onChange={() => setUserGroups((current) => current.includes(group.name) ? current.filter((name) => name !== group.name) : [...current, group.name])} /><span><strong><PrivateValue>{group.display_name}</PrivateValue></strong></span></label>)}</div></fieldset>}
-              {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
-              <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || !validExpiry || !invitationLabel.trim() || !Number(effectiveMaxUses) || Number(effectiveMaxUses) > 500}>{adminActionBusy ? "Creating link…" : "Create invite link"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeUserForm}>Cancel</button></div>
-            </form>}
-          </>;
+  return <form className="client-form admin-create-form user-create-page" onSubmit={createInvitation}>
+    <label className="admin-field"><span>Admin-only user label</span><input autoComplete="off" maxLength={80} value={invitationLabel} onChange={(event) => setInvitationLabel(event.target.value)} placeholder="Community event" required /><small>Only administrators see this label in the account and invite lists.</small></label>
+    <label className="admin-field"><span>Email recipient <em>Optional</em></span><input type="email" autoComplete="email" maxLength={320} value={invitationEmail} onChange={(event) => setInvitationEmail(event.target.value)} placeholder="person@example.com" /><small>Add an address to make this a one-use email invitation. You can open a prefilled email after creating it.</small></label>
+    <div className="invitation-settings">
+      <label className="admin-field"><span>User limit</span><input type="number" min={1} max={500} value={effectiveMaxUses} onChange={(event) => setInvitationMaxUses(event.target.value)} disabled={Boolean(email)} required /><small>{email ? "Email invitations are limited to one user." : "How many accounts can use this link?"}</small></label>
+      <div className="invitation-expiry-setting">
+        <div className="invitation-expiry-fields">
+          <label className="admin-field">
+            <span>Link expires in</span>
+            <input type="number" min={1} max={maxExpiry} value={invitationExpiry} onChange={(event) => setInvitationExpiry(event.target.value)} aria-invalid={!validExpiry} aria-describedby="invitation-expiry-range" required />
+          </label>
+          <label className="admin-field"><span>Unit</span><select value={invitationExpiryUnit} onChange={(event) => setInvitationExpiryUnit(event.target.value as ExpiryUnit)}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option><option value="years">Years</option></select></label>
+        </div>
+        <small id="invitation-expiry-range" aria-live="polite">{validExpiry ? `Range: ${expiryRange}.` : `Enter ${expiryRange}.`}</small>
+      </div>
+    </div>
+    {groups.length > 0 && <fieldset className="admin-options">
+      <legend>Groups <em>Optional</em></legend>
+      <p className="admin-hint">Everyone who joins through this link will be added to the selected groups.</p>
+      <div className="admin-choice-grid">{groups.map(group => <label className="admin-check" key={group.id}>
+        <input type="checkbox" aria-label={`${group.display_name} ${group.name}`} checked={userGroups.includes(group.name)}
+          onChange={() => setUserGroups(current => current.includes(group.name)
+            ? current.filter(name => name !== group.name) : [...current, group.name])} />
+        <span>
+          <strong><PrivateValue>{group.display_name}</PrivateValue></strong>
+          <small><PrivateValue>{group.name}</PrivateValue></small>
+        </span>
+      </label>)}</div>
+    </fieldset>}
+    {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
+    <div className="client-form-actions"><button className="primary-action client-submit" type="submit" disabled={adminActionBusy || !validExpiry || !invitationLabel.trim() || !Number(effectiveMaxUses) || Number(effectiveMaxUses) > 500}>{adminActionBusy ? "Creating link…" : "Create invite link"}</button><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={closeUserForm}>Cancel</button></div>
+  </form>;
 }

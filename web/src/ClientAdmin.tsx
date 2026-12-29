@@ -1,12 +1,16 @@
+import { AccountList, ClientList, GroupList } from "./admin/Directories";
+import { useListFilter } from "./admin/DirectoryList";
+import { InvitationList } from "./admin/InvitationList";
+import { RecordTable } from "./components/RecordTable";
 import { InvitationEditor } from "./admin/InvitationEditor";
 import { GroupEditor } from "./admin/GroupEditor";
 import { ClientEditor } from "./admin/ClientEditor";
 import { UserEditor } from "./admin/UserEditor";
 import { Credential } from "./admin/Credential";
 import type { Session, Client, Group, AdminUser, Invitation, SigningKey, AccountPasskey, ConsentGrant, CreatedClient, RegistrationStart, AuthenticationStart, CredentialChangeApproval } from "./lib/apiTypes";
-import { Check, Fingerprint, KeyRound, LogOut, Pencil, Plus, Shield, ShieldCheck, Users, UserRound, Stamp, Trash2 } from "lucide-react";
-import { NavLink, useLocation, useNavigate } from "react-router-dom";
-import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Check, Fingerprint, KeyRound, LogOut, Plus, Shield, ShieldCheck, Users, UserRound, Stamp, Trash2 } from "lucide-react";
+import { NavLink, useLocation, useNavigate } from "react-router";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { HankoSeal } from "./components/HankoSeal";
 import { PrivateValue } from "./components/PrivacyMode";
@@ -101,13 +105,6 @@ function parseAdminRoute(pathname: string): AdminRoute {
   return route;
 }
 
-function invitationStatus(invitation: Invitation) {
-  if (invitation.revoked) return "Revoked";
-  if (invitation.expires_at <= Date.now() / 1000) return "Expired";
-  if (invitation.use_count >= invitation.max_uses) return "Limit reached";
-  return "Active";
-}
-
 function formatBuildDate(value: string | undefined) {
   if (!value || value === "unknown") return "Unknown";
   const date = new Date(value);
@@ -138,26 +135,29 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const activeTab = previewScreen ? previewTab() : userClaimsReturnGroup ? "users" : route.tab;
   const [clients, setClients] = useState<Client[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
-  const [usersRevision, setUsersRevision] = useState(0);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const editingUser = users.find(user => user.id === route.userId) ?? null;
   const [signingKeys, setSigningKeys] = useState<SigningKey[]>([]);
   const [tabLoading, setTabLoading] = useState(true);
-  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadAttempts, setLoadAttempts] = useState<Record<string, number>>({});
   const [loadError, setLoadError] = useState("");
   const [sessionsRevoked, setSessionsRevoked] = useState(false);
-  const [error, setError] = useState("");
+  const clientFilter = useListFilter();
+  const accountFilter = useListFilter();
+  const inviteFilter = useListFilter();
+  const groupFilter = useListFilter();
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const clientFormMode = previewScreen === "client-form" ? "create" : route.clientFormMode;
-  const [credentialsUpdated, setCredentialsUpdated] = useState(false);
   const userFormOpen = previewScreen === "invite" || previewScreen === "invite-ready" || route.userFormOpen;
+  const view = activeTab === "users" && userFormOpen ? "invite" : activeTab;
+  const loadAttempt = loadAttempts[view] ?? 0;
   const groupFormOpen = route.groupFormOpen;
   const editingGroupId = route.groupId || (userClaimsReturnGroup ? userClaimsReturnGroupId : "");
   const groupBeingEdited = groups.find(group => group.id === editingGroupId) ?? null;
   const editingClientId = route.clientId;
-  const [created, setCreated] = useState<CreatedClient | null>(null);
-  const [copied, setCopied] = useState("");
+  const [created, setCreated] = useState<(CreatedClient & { updated: boolean }) | null>(null);
+  const credentialsPanel = useRef<HTMLElement>(null);
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyAddStage, setPasskeyAddStage] = useState<"confirming" | "creating">("confirming");
   const [passkeyError, setPasskeyError] = useState("");
@@ -192,8 +192,9 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const addGroupButton = useRef<HTMLButtonElement>(null);
   const [deletingGroupId, setDeletingGroupId] = useState("");
-  const [adminActionBusy, setAdminActionBusy] = useState(false);
-  const [adminActionMessage, setAdminActionMessage] = useState("");
+  const [groupError, setGroupError] = useState("");
+  const [rotatingKey, setRotatingKey] = useState(false);
+  const [rotation, setRotation] = useState<{ success: boolean; message: string } | null>(null);
 
   useEffect(() => {
     if (!previewScreen && route.canonicalPath !== location.pathname) {
@@ -201,17 +202,33 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     }
   }, [location.pathname, navigate, previewScreen, route.canonicalPath]);
 
-  function openCreateClient() { setCreated(null); setCredentialsUpdated(false); setError(""); navigate(`${TAB_PATHS.clients}/new`); }
-  function openEditClient(client: Client) { setCreated(null); setCredentialsUpdated(false); setError(""); navigate(`${TAB_PATHS.clients}/${encodeURIComponent(client.client_id)}/edit`); }
-  function closeClientForm() { setError(""); navigate(TAB_PATHS.clients); }
+  function openCreateClient() { navigate(`${TAB_PATHS.clients}/new`); }
+  function openEditClient(client: Client) { navigate(`${TAB_PATHS.clients}/${encodeURIComponent(client.client_id)}/edit`); }
+  function closeClientForm() { navigate(TAB_PATHS.clients); }
 
   function openCreateGroup() { navigate(`${TAB_PATHS.groups}/new`); }
   function openEditGroup(group: Group) { navigate(`${TAB_PATHS.groups}/${encodeURIComponent(group.id)}/edit`); }
   function closeGroupForm() { navigate(TAB_PATHS.groups); }
 
-  async function refreshClients() {
-    setClients(await api<Client[]>("/api/admin/clients"));
+  function reloadTab() {
+    // Completing a request in another section must not remount an open editor.
+    setLoadAttempts(attempts => ({ ...attempts, [view]: (attempts[view] ?? 0) + 1 }));
   }
+
+  // A list reload can fail independently of a successful write. Show any
+  // one-time secret immediately and keep it through retries on this screen.
+  function finishClientEdit(client?: CreatedClient) {
+    if (client && (clientFormMode === "create" || client.client_secret)) {
+      setCreated({ ...client, updated: clientFormMode === "edit" });
+    }
+    closeClientForm();
+    reloadTab();
+  }
+
+  useEffect(() => {
+    if (activeTab !== "clients" || clientFormMode !== null) setCreated(null);
+    else credentialsPanel.current?.focus();
+  }, [activeTab, clientFormMode]);
 
   async function refreshPasskeys() {
     const records = await api<AccountPasskey[]>("/api/passkeys");
@@ -219,19 +236,15 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     setPasskeyDrafts(Object.fromEntries(records.map((passkey) => [passkey.id, passkey.label])));
   }
 
-  async function refreshConsents() {
-    setConsents(await api<ConsentGrant[]>("/api/account/consents"));
-  }
-
   useEffect(() => {
     let active = true;
     async function loadTabData() {
       setTabLoading(true);
       setLoadError("");
-      setPasskeysLoading(activeTab === "passkeys");
-      setConsentsLoading(activeTab === "consents");
+      setPasskeysLoading(view === "passkeys");
+      setConsentsLoading(view === "consents");
       try {
-        const data = await loadDashboardTab<unknown>(activeTab, isAdmin, path => api(path));
+        const data = await loadDashboardTab<unknown>(view, isAdmin, path => api(path));
         if (!active) return;
         if (data.clients) setClients(data.clients as Client[]);
         if (data.groups) setGroups(data.groups as Group[]);
@@ -256,7 +269,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     }
     void loadTabData();
     return () => { active = false; };
-  }, [activeTab, isAdmin, loadAttempt]);
+  }, [view, isAdmin, loadAttempt]);
 
   async function revokeConsent(grant: ConsentGrant) {
     setConsentActionId(grant.client_id);
@@ -264,8 +277,8 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     setConsentMessage("");
     try {
       await api(`/api/account/consents/${encodeURIComponent(grant.client_id)}`, { method: "DELETE" });
-      await refreshConsents();
-      setConsentMessage(`Access for ${grant.client_name} was revoked.`);
+      setConsents(current => current.filter(item => item.client_id !== grant.client_id));
+      setConsentMessage("Application access revoked.");
     } catch (cause) {
       setConsentError(errorMessage(cause, "revoke application access"));
     } finally {
@@ -274,17 +287,14 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   }
 
   useEffect(() => {
-    if (clientFormMode !== null || userFormOpen || groupFormOpen || editingUser) {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+    if (clientFormMode !== null || userFormOpen || groupFormOpen || route.userId) {
+      window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     }
-  }, [clientFormMode, userFormOpen, groupFormOpen, editingUser]);
+  }, [clientFormMode, userFormOpen, groupFormOpen, route.userId]);
 
   function openCreateUser() { navigate(`${TAB_PATHS.users}/invite`); }
 
-  function closeUserForm() {
-    setAdminActionMessage("");
-    navigate(TAB_PATHS.users);
-  }
+  function closeUserForm() { navigate(TAB_PATHS.users); }
 
   function openEditUser(user: AdminUser, returnToGroup = false) {
     navigate(`${TAB_PATHS.users}/${encodeURIComponent(user.id)}/edit`, {
@@ -298,19 +308,24 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
       : TAB_PATHS.users);
   }
 
-  async function removeInvitation(invitation: Invitation) {
-    const confirmed = window.confirm("Remove this invite? This permanently deletes the invite link and makes it unusable.");
-    if (!confirmed) return;
-    setAdminActionBusy(true);
-    setAdminActionMessage("");
-    try {
-      await api(`/api/admin/invitations/${encodeURIComponent(invitation.id)}`, { method: "DELETE" });
-      setInvitations(await api<Invitation[]>("/api/admin/invitations"));
-    } catch (removeError) {
-      setAdminActionMessage(errorMessage(removeError, "remove invitation"));
-    } finally {
-      setAdminActionBusy(false);
-    }
+  async function reloadMemberships() {
+    const [accounts, groups] = await Promise.all([
+      api<AdminUser[]>("/api/admin/users"), api<Group[]>("/api/admin/groups"),
+    ]);
+    if (route.userId && !accounts.some(user => user.id === route.userId)) throw new Error("This account is no longer available.");
+    if (route.groupId && !groups.some(group => group.id === route.groupId)) throw new Error("This group is no longer available.");
+    setUsers(accounts);
+    setGroups(groups);
+  }
+
+  function updateMembers(group: Group, ids: Set<string>) {
+    setUsers(current => current.map(user => {
+      const included = ids.has(user.id);
+      if (included === user.groups.includes(group.name)) return user;
+      const groups = included ? [...user.groups, group.name].sort() : user.groups.filter(name => name !== group.name);
+      return { ...user, groups };
+    }));
+    setGroups(current => current.map(item => item.id === group.id ? { ...item, member_count: ids.size } : item));
   }
 
   async function deleteGroup(group: Group) {
@@ -321,8 +336,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     // The Delete button loses focus as soon as the pending request disables it.
     addGroupButton.current?.focus();
     setDeletingGroupId(group.id);
-    setAdminActionBusy(true);
-    setAdminActionMessage("");
+    setGroupError("");
     try {
       await api(`/api/admin/groups/${encodeURIComponent(group.id)}`, { method: "DELETE" });
       setGroups((current) => current.filter((item) => item.id !== group.id));
@@ -331,24 +345,23 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
         groups: user.groups.filter((name) => name !== group.name),
       })));
     } catch (deleteError) {
-      setAdminActionMessage(errorMessage(deleteError, "delete group"));
+      setGroupError(errorMessage(deleteError, "delete group"));
     } finally {
       setDeletingGroupId("");
-      setAdminActionBusy(false);
     }
   }
 
   async function rotateSigningKey() {
-    setAdminActionBusy(true);
-    setAdminActionMessage("");
+    setRotatingKey(true);
+    setRotation(null);
     try {
       await api("/api/admin/signing-keys", { method: "POST" });
-      setSigningKeys(await api<SigningKey[]>("/api/admin/signing-keys"));
-      setAdminActionMessage("A new signing key is active.");
+      setRotation({ success: true, message: "A new signing key is active." });
+      reloadTab();
     } catch (rotateError) {
-      setAdminActionMessage(errorMessage(rotateError, "rotate signing key"));
+      setRotation({ success: false, message: errorMessage(rotateError, "rotate signing key") });
     } finally {
-      setAdminActionBusy(false);
+      setRotatingKey(false);
     }
   }
 
@@ -497,19 +510,9 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
     }
   }
 
-  async function copyValue(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(label);
-      window.setTimeout(() => setCopied(""), 1600);
-    } catch {
-      setCopied("");
-    }
-  }
-
   function resetTabState() {
-    setAdminActionMessage("");
-    setError("");
+    setGroupError("");
+    setRotation(null);
   }
 
   function selectTab(tab: Tab) {
@@ -532,8 +535,8 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const tabs: { id: Tab; label: string; icon: ReactNode }[] = [
     ...(isAdmin ? [
       { id: "clients" as const, label: "Clients", icon: <KeyRound aria-hidden="true" /> },
-      { id: "users" as const, label: "Users", icon: <Users aria-hidden="true" /> },
-      { id: "groups" as const, label: "Groups", icon: <UserRound aria-hidden="true" /> },
+      { id: "users" as const, label: "Users", icon: <UserRound aria-hidden="true" /> },
+      { id: "groups" as const, label: "Groups", icon: <Users aria-hidden="true" /> },
       { id: "keys" as const, label: "Signing keys", icon: <Shield aria-hidden="true" /> },
     ] : []),
     { id: "hanko", label: "Profile", icon: <Stamp aria-hidden="true" /> },
@@ -542,7 +545,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   ];
   const tabTitles: Record<Tab, [string, string]> = {
     clients: ["OIDC clients", "Connect applications to Hanko."],
-    users: ["Users", "Create invite links, review accounts, and manage custom claims."],
+    users: ["Users", "Manage accounts, group memberships and invite links."],
     groups: ["Groups", "Manage memberships, scoped claims, and OIDC client access."],
     keys: ["Signing keys", "Manage the keys used to sign tokens."],
     hanko: ["Your profile", "Manage the details shared with apps and your personal Hanko."],
@@ -552,15 +555,20 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   const [tabTitle, tabDescription] = tabTitles[activeTab];
   const clientBeingEdited = clients.find((client) => client.client_id === editingClientId) ?? null;
 
+  const missingRecord = activeTab === "clients" && editingClientId && !clientBeingEdited ? "client"
+    : activeTab === "users" && route.userId && !editingUser ? "user"
+    : activeTab === "groups" && editingGroupId && !groupBeingEdited ? "group" : "";
+  const pageError = loadError || (missingRecord ? `This ${missingRecord} is unavailable. It may have been removed.` : "");
+
   const title = activeTab === "clients" && clientFormMode !== null
     ? clientFormMode === "edit" ? "Edit OIDC client" : "Add an OIDC client"
-    : activeTab === "users" && editingUser ? "Edit user"
+    : activeTab === "users" && route.userId ? "Edit user"
       : activeTab === "users" && userFormOpen ? "Invite a user"
       : activeTab === "groups" && groupFormOpen ? editingGroupId ? "Edit a group" : "Create a group" : tabTitle;
   const description = activeTab === "clients" && clientFormMode !== null
     ? "Configure how this application connects to Hanko."
-      : activeTab === "users" && editingUser ? userClaimsReturnGroup ? "Manage this member’s custom claims."
-        : "Review account details and manage this user’s custom claims."
+      : activeTab === "users" && route.userId ? userClaimsReturnGroup ? "Manage this member’s custom claims."
+        : "Review account details, group memberships and custom claims."
       : activeTab === "users" && userFormOpen ? "Create an invitation for someone to set up an account."
       : activeTab === "groups" && groupFormOpen ? "Set group details, membership, and claims shared with its members." : tabDescription;
 
@@ -575,6 +583,7 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
   return <AdminScene>
     <div className="admin-layout">
       <nav className="admin-nav" aria-label="Account and administration">
+        <div className="admin-brand"><img src={appPath("hanko.svg")} alt="" />Hanko</div>
         <label className="admin-mobile-select"><span>Section</span><select value={activeTab} onChange={(event) => selectTab(event.target.value as Tab)}>
           {isAdmin && <optgroup label="Administration">{tabs.filter((tab) => ["clients", "users", "groups", "keys"].includes(tab.id)).map((tab) => <option key={tab.id} value={tab.id}>{tab.label}</option>)}</optgroup>}
           <optgroup label="Account">{tabs.filter((tab) => tab.id === "hanko" || tab.id === "passkeys" || tab.id === "consents").map((tab) => <option key={tab.id} value={tab.id}>{tab.label}</option>)}</optgroup>
@@ -593,142 +602,72 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
           </button>
           {logoutError && <p className="admin-message admin-message-error" role="alert">{logoutError}</p>}
         </div>
-        <aside className="admin-nav-build-info" aria-labelledby="server-version-title">
-          <h2 id="server-version-title">Hanko server</h2>
-          <dl>
-            <div><dt>Version</dt><dd>{session.server?.version ?? "Unknown"}</dd></div>
-            <div><dt>Commit</dt><dd><code>{session.server?.commit && session.server.commit !== "unknown" ? session.server.commit.slice(0, 12) : "Unknown"}</code></dd></div>
-            <div><dt>Build date</dt><dd>{formatBuildDate(session.server?.build_date)}</dd></div>
-          </dl>
-        </aside>
       </nav>
 
       <section className="admin-content" aria-labelledby="admin-page-title">
         <header className="admin-heading">
           {(activeTab === "clients" && clientFormMode !== null) && <button className="admin-back-action" type="button" onClick={closeClientForm}>← Back to clients</button>}
-          {(activeTab === "users" && (userFormOpen || editingUser)) && <button className="admin-back-action" type="button" onClick={editingUser ? closeUserEditor : closeUserForm}>{editingUser && userClaimsReturnGroup ? "← Back to group" : "← Back to users"}</button>}
+          {(activeTab === "users" && (userFormOpen || route.userId)) && <button className="admin-back-action" type="button" onClick={route.userId ? closeUserEditor : closeUserForm}>{route.userId && userClaimsReturnGroup ? "← Back to group" : "← Back to users"}</button>}
           {(activeTab === "groups" && groupFormOpen) && <button className="admin-back-action" type="button" onClick={closeGroupForm}>← Back to groups</button>}
           <h1 id="admin-page-title">{title}</h1>
           <p>{description}</p>
         </header>
-        {tabLoading ? <div className="admin-loading"><HankoSeal size={42} /><p>Loading…</p></div> : loadError ? <div>
-          <p className="admin-message admin-message-error" role="alert">{loadError}</p>
-          <button type="button" className="client-list-action" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Retry</button>
+        {activeTab === "clients" && isAdmin && clientFormMode === null && created && <section ref={credentialsPanel} className="created-client" tabIndex={-1} aria-labelledby="credentials-heading">
+          <div className="created-title"><span><Check aria-hidden="true" /></span><div><h2 id="credentials-heading">{created.updated ? "Client credentials updated" : "Client created"}</h2><p>Save these credentials in the application.</p></div></div>
+          <Credential label="Client ID" value={created.client_id} />
+          {created.client_secret && <Credential label="Client secret" detail="shown once" value={created.client_secret} />}
+          <p className="created-footnote">{created.client_secret
+            ? "The client secret cannot be viewed again after you leave this screen."
+            : "This client has no client secret and must use PKCE S256."}</p>
+          <button type="button" className="client-list-action" onClick={() => setCreated(null)}>Dismiss credentials</button>
+        </section>}
+
+        {tabLoading ? <div className="admin-loading"><HankoSeal size={42} /><p>Loading…</p></div> : pageError ? <div>
+          <p className="admin-message admin-message-error" role="alert">{pageError}</p>
+          <button type="button" className="client-list-action" onClick={reloadTab}>Retry</button>
         </div> : <>
-          {activeTab === "clients" && isAdmin && clientFormMode === null && <>
-    <section className="registered-clients">
-      <div className="client-list-heading">
-        <h2>Registered clients <span>{clients.length}</span></h2>
-        <button className="client-add-action" type="button" onClick={openCreateClient}><Plus aria-hidden="true" /> Add a client</button>
-      </div>
-      {error && <p className="admin-message admin-message-error" role="alert">{error}</p>}
-      {clients.length === 0
-        ? <p className="admin-hint">No clients have been added yet.</p>
-        : <div className="admin-table-scroll"><table className="admin-table client-table">
-          <thead><tr><th scope="col">Application</th><th scope="col">Scopes</th><th scope="col">Client ID</th><th scope="col">Type</th><th scope="col">Users</th><th scope="col">Status</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
-          <tbody>{clients.map((client) => <tr key={client.client_id}>
-            <td><strong><PrivateValue>{client.name}</PrivateValue></strong></td>
-            <td><div className="client-scope-list" aria-label={`Enabled scopes: ${client.scopes.join(", ")}`}>{client.scopes.map((scope) => <span className="client-scope-chip" key={scope}>{scope}</span>)}</div></td>
-            <td><code className="table-id"><PrivateValue>{client.client_id}</PrivateValue></code></td>
-            <td>{client.client_type === "public" ? "Public" : "Confidential"}<small>{client.token_endpoint_auth_method} · PKCE {client.pkce_policy}</small></td>
-            <td>{client.user_count ?? 0}</td>
-            <td><span className={client.enabled ? "client-status" : "client-status disabled"}>{client.enabled ? "Enabled" : "Disabled"}</span></td>
-            <td><div className="table-actions">
-              <button className="client-list-action" type="button" onClick={() => openEditClient(client)}><Pencil aria-hidden="true" /><span>Edit</span></button>
-            </div></td>
-          </tr>)}</tbody>
-        </table></div>}
-    </section>
-
-    {created && <section className="created-client" role="status">
-      <div className="created-title"><span><Check aria-hidden="true" /></span><div><h2>{credentialsUpdated ? "Client credentials updated" : "Client created"}</h2><p>Save these credentials in the application.</p></div></div>
-      <Credential label="Client ID" value={created.client_id} copied={copied === "id"} onCopy={() => copyValue("id", created.client_id)} />
-      {created.client_secret && <Credential label="Client secret · shown once" value={created.client_secret} copied={copied === "secret"} onCopy={() => copyValue("secret", created.client_secret!)} />}
-      <p className="created-footnote">{created.client_secret
-        ? "The client secret cannot be viewed again after you leave this screen."
-        : "This client has no client secret and must use PKCE S256."}</p>
-    </section>}
-
-          </>}
+          {activeTab === "clients" && isAdmin && clientFormMode === null &&
+            <ClientList clients={clients} filter={clientFilter} onCreate={openCreateClient} onEdit={openEditClient} />}
 
           {activeTab === "clients" && isAdmin && clientFormMode !== null && (clientFormMode === "create" || clientBeingEdited) && <ClientEditor
             key={editingClientId || "new"} clientBeingEdited={clientBeingEdited} groups={groups} closeClientForm={closeClientForm}
-            onSaved={async client => {
-              if (clientFormMode === "create" || client.client_secret) { setCreated(client); setCredentialsUpdated(clientFormMode === "edit"); }
-              await refreshClients();
-              closeClientForm();
-            }}
-            onDeleted={async () => { await refreshClients(); closeClientForm(); }}
+            onSaved={finishClientEdit} onDeleted={() => finishClientEdit()}
           />}
 
           {activeTab === "users" && isAdmin && !userFormOpen && !editingUser && <>
-            <div className="client-list-heading user-list-heading"><h2>Accounts <span>{users.length}</span></h2></div>
-            {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
-            <section className="registered-clients admin-records user-records">
-              {users.length === 0 ? <p className="admin-hint">No accounts found.</p> : <div className="admin-table-scroll"><table className="admin-table user-table">
-                <thead><tr><th scope="col">User</th><th scope="col">Username</th><th scope="col">Groups</th><th scope="col">Invite label</th><th scope="col">Status</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
-                <tbody>{users.map((user) =>
-                  <tr key={user.id}>
-                    <td><strong><PrivateValue>{user.display_name || user.username}</PrivateValue></strong></td><td><code className="table-id"><PrivateValue>{user.username}</PrivateValue></code></td><td>{user.groups.length ? <PrivateValue>{user.groups.join(", ")}</PrivateValue> : <span className="table-muted">—</span>}</td><td>{user.invitation_label ? <PrivateValue>{user.invitation_label}</PrivateValue> : <span className="table-muted">—</span>}</td>
-                    <td><span className={`client-status${user.disabled ? " disabled" : ""}`}>{user.disabled ? "Disabled" : user.is_admin ? "Administrator" : "Active"}</span></td>
-                    <td><button className="client-list-action membership-action" type="button" onClick={() => void openEditUser(user)}><Pencil aria-hidden="true" />Edit user</button></td>
-                  </tr>
-                )}</tbody>
-              </table></div>}
-            </section>
-            <section className="registered-clients admin-records">
-              <div className="client-list-heading"><h2>Invite links <span>{invitations.length}</span></h2><button className="client-add-action" type="button" onClick={openCreateUser}><Plus aria-hidden="true" /> Create an invite</button></div>
-              {invitations.length === 0 ? <p className="admin-hint">No invite links yet.</p> : <div className="admin-table-scroll"><table className="admin-table invitation-table">
-                <thead><tr><th scope="col">Invite</th><th scope="col">Email</th><th scope="col">Uses</th><th scope="col">Expires</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
-                <tbody>{invitations.map((invitation) => {
-                  const status = invitationStatus(invitation);
-                  return <tr key={invitation.id}>
-                    <td><strong><PrivateValue>{invitation.label}</PrivateValue></strong></td>
-                    <td>{invitation.email ? <PrivateValue>{invitation.email}</PrivateValue> : <span className="table-muted">Anyone with link</span>}</td>
-                    <td><PrivateValue>{invitation.use_count} of {invitation.max_uses}</PrivateValue></td>
-                    <td><PrivateValue>{new Date(invitation.expires_at * 1000).toLocaleDateString()}</PrivateValue></td>
-                    <td><span className={`client-status${status === "Active" ? "" : " disabled"}`}>{status}</span></td>
-                    <td><button className="invitation-remove" type="button" onClick={() => removeInvitation(invitation)} disabled={adminActionBusy}>Remove</button></td>
-                  </tr>;
-                })}</tbody>
-              </table></div>}
-            </section>
+            <AccountList users={users} filter={accountFilter} onEdit={openEditUser} onInvite={openCreateUser} />
+            <InvitationList invitations={invitations} setInvitations={setInvitations} filter={inviteFilter} />
           </>}
 
-          {activeTab === "users" && isAdmin && editingUser && <UserEditor key={editingUser.id} editingUser={editingUser} closeUserEditor={closeUserEditor} onDeleted={id => { setUsers(current => current.filter(user => user.id !== id)); setUsersRevision(value => value + 1); }} />}
+          {activeTab === "users" && isAdmin && editingUser && <UserEditor
+            key={editingUser.id} editingUser={editingUser} groups={groups} closeUserEditor={closeUserEditor}
+            onDeleted={id => setUsers(current => current.filter(user => user.id !== id))}
+            onReloadGroups={reloadMemberships}
+            onGroupsSaved={userClaimsReturnGroup ? undefined : names => {
+              setUsers(current => current.map(user => user.id === editingUser.id ? { ...user, groups: names } : user));
+            }}
+          />}
 
-          {activeTab === "users" && isAdmin && userFormOpen && <InvitationEditor groups={groups} previewReady={previewScreen === "invite-ready"} closeUserForm={closeUserForm} onCreated={async () => setInvitations(await api<Invitation[]>("/api/admin/invitations"))} />}
+          {activeTab === "users" && isAdmin && userFormOpen && <InvitationEditor groups={groups} previewReady={previewScreen === "invite-ready"} closeUserForm={closeUserForm} />}
 
-          {activeTab === "groups" && isAdmin && !groupFormOpen && <>
-            <div className="client-list-heading user-list-heading"><h2>Groups <span>{groups.length}</span></h2><button ref={addGroupButton} className="client-add-action" type="button" onClick={openCreateGroup}><Plus aria-hidden="true" /> Add a group</button></div>
-            {adminActionMessage && <p className="admin-message admin-message-error" role="alert">{adminActionMessage}</p>}
-            <section className="registered-clients admin-records user-records">{groups.length === 0 ? <p className="admin-hint">No groups have been created.</p> : <div className="admin-table-scroll"><table className="admin-table group-table">
-              <thead><tr><th scope="col">Group name</th><th scope="col">Display name</th><th scope="col">Claims</th><th scope="col">Members</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
-              <tbody>{groups.map((group) => <Fragment key={group.id}>
-                <tr key={group.id}>
-                  <td><code className="table-id"><PrivateValue>{group.name}</PrivateValue></code></td>
-                  <td><strong><PrivateValue>{group.display_name}</PrivateValue></strong></td>
-                  <td>{(group.claims ?? []).length ? <span>{(group.claims ?? []).map((claim) => claim.claim_name).join(", ")}</span> : <span className="table-muted">—</span>}</td>
-                  <td><PrivateValue>{group.member_count}</PrivateValue></td>
-                  <td><div className="table-actions"><button className="client-list-action" type="button" disabled={adminActionBusy} onClick={() => void openEditGroup(group)}><Pencil aria-hidden="true" /><span>Edit</span></button><button className="client-list-action client-remove-action" type="button" disabled={adminActionBusy} onClick={() => void deleteGroup(group)}><Trash2 aria-hidden="true" /><span>{deletingGroupId === group.id ? "Deleting…" : "Delete"}</span></button></div></td>
-                </tr>
-              </Fragment>)}</tbody>
-            </table></div>}</section>
-          </>}
+          {activeTab === "groups" && isAdmin && !groupFormOpen && <GroupList
+            groups={groups} filter={groupFilter} onCreate={openCreateGroup} onEdit={openEditGroup} onDelete={deleteGroup}
+            deletingId={deletingGroupId} error={groupError} addButton={addGroupButton}
+          />}
 
           {activeTab === "keys" && isAdmin && <>
-            <div className="key-management"><div className="key-management-copy"><p className="admin-hint">Signing keys let Hanko sign the ID and access tokens it issues. Connected apps use the matching public keys to verify each token.</p><p className="admin-hint">Rotating creates a new active key for future tokens. The old public key stays available for 15 minutes so current tokens remain verifiable; users stay signed in.</p></div><button className="secondary-action" type="button" onClick={rotateSigningKey} disabled={adminActionBusy}><Shield aria-hidden="true" />{adminActionBusy ? "Creating new key…" : "Rotate signing key"}</button></div>
-            {adminActionMessage && <p className="passkey-feedback passkey-feedback-success" role="status">{adminActionMessage}</p>}
-            <section className="registered-clients admin-records"><h2>Keys <span>{signingKeys.length}</span></h2>{signingKeys.length === 0 ? <p className="admin-hint">No signing keys found.</p> : <div className="admin-table-scroll"><table className="admin-table signing-key-table">
-              <thead><tr><th scope="col">Key ID</th><th scope="col">Algorithm</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Retires</th></tr></thead>
-              <tbody>{signingKeys.map((key) => <tr key={key.kid}>
-                <td><code className="table-id"><PrivateValue>{key.kid}</PrivateValue></code></td>
-                <td>{key.algorithm}</td>
-                <td><span className={`client-status${key.status === "active" ? "" : " disabled"}`}>{key.status}</span></td>
-                <td><PrivateValue>{new Date(key.created_at * 1000).toLocaleDateString()}</PrivateValue></td>
-                <td>{key.retire_after ? <PrivateValue>{new Date(key.retire_after * 1000).toLocaleDateString()}</PrivateValue> : <span className="table-muted">—</span>}</td>
-              </tr>)}</tbody>
-            </table></div>}</section>
+            <div className="key-management"><div className="key-management-copy"><p className="admin-hint">Signing keys let Hanko sign the ID and access tokens it issues. Connected apps use the matching public keys to verify each token.</p><p className="admin-hint">Rotating creates a new active key for future tokens. The old public key stays available for 15 minutes so current tokens remain verifiable; users stay signed in.</p></div><button className="secondary-action" type="button" onClick={rotateSigningKey} disabled={rotatingKey}><Shield aria-hidden="true" />{rotatingKey ? "Creating new key…" : "Rotate signing key"}</button></div>
+            {rotation && <p className={rotation.success ? "passkey-feedback passkey-feedback-success" : "admin-message admin-message-error"}
+              role={rotation.success ? "status" : "alert"}>{rotation.message}</p>}
+            <section className="registered-clients admin-records"><h2>Keys <span>{signingKeys.length}</span></h2>{signingKeys.length === 0 ? <p className="admin-hint">No signing keys found.</p> :
+              <RecordTable title="Signing keys" className="signing-key-table" records={signingKeys} rowKey={key => key.kid} columns={[
+                { label: "Key ID", cell: key => <code className="table-id"><PrivateValue>{key.kid}</PrivateValue></code> },
+                { label: "Algorithm", cell: key => key.algorithm },
+                { label: "Status", cell: key => <span className={`client-status${key.status === "active" ? "" : " disabled"}`}>{key.status}</span> },
+                { label: "Created", cell: key => <PrivateValue>{new Date(key.created_at * 1000).toLocaleString()}</PrivateValue> },
+                { label: "Retires", cell: key => key.retire_after ? <PrivateValue>{new Date(key.retire_after * 1000).toLocaleString()}</PrivateValue> : <span className="table-muted">—</span> },
+              ]} />}
+            </section>
           </>}
 
           {activeTab === "hanko" && <section className="account-hanko">
@@ -755,16 +694,25 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
             <p className="admin-hint">Consent expiry means the application must ask again on your next sign-in. Offline access can continue after consent expires. Revoke access to disable its refresh tokens and require consent again; already issued access tokens remain valid until they expire.</p>
             {consentMessage && <p className="admin-message" role="status">{consentMessage}</p>}
             {consentError && <p className="admin-message admin-message-error" role="alert">{consentError}</p>}
-            {consentsLoading ? <p className="admin-hint">Loading authorized applications…</p> : consents.length === 0 ? <p className="admin-hint">You haven’t authorized any applications.</p> : <div className="admin-table-scroll"><table className="admin-table consent-table">
-              <thead><tr><th scope="col">Application</th><th scope="col">Authorized</th><th scope="col">Consent expires</th><th scope="col">Granted scopes</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
-              <tbody>{consents.map((grant) => <tr key={grant.client_id}>
-                <td><strong>{grant.client_name}</strong><small><code className="table-id"><PrivateValue>{grant.client_id}</PrivateValue></code></small></td>
-                <td><PrivateValue>{new Date(grant.granted_at * 1000).toLocaleDateString()}</PrivateValue></td>
-                <td>{grant.expires_at ? <PrivateValue>{new Date(grant.expires_at * 1000).toLocaleString()}{grant.expires_at <= Date.now() / 1000 ? " (expired)" : ""}</PrivateValue> : <span className="table-muted">No expiry</span>}</td>
-                <td><div className="client-scope-list" aria-label={`Granted scopes: ${grant.scopes.join(", ")}`}>{grant.scopes.map((scope) => <span className="client-scope-chip" key={scope}>{scope}</span>)}</div></td>
-                <td><div className="table-actions"><button className="client-list-action client-remove-action" type="button" onClick={() => void revokeConsent(grant)} disabled={Boolean(consentActionId)}><Trash2 aria-hidden="true" />{consentActionId === grant.client_id ? "Revoking…" : "Revoke access"}</button></div></td>
-              </tr>)}</tbody>
-            </table></div>}
+            {consentsLoading ? <p className="admin-hint">Loading authorized applications…</p> : consents.length === 0 ? <p className="admin-hint">You haven’t authorized any applications.</p> :
+              <RecordTable title="Authorized applications" className="consent-table" records={consents} rowKey={grant => grant.client_id}
+                columns={[
+                  { label: "Application", cell: grant => <>
+                    <strong><PrivateValue>{grant.client_name}</PrivateValue></strong>
+                    <small><code className="table-id"><PrivateValue>{grant.client_id}</PrivateValue></code></small>
+                  </> },
+                  { label: "Authorized", cell: grant => <PrivateValue>{new Date(grant.granted_at * 1000).toLocaleDateString()}</PrivateValue> },
+                  { label: "Consent expires", cell: grant => grant.expires_at ?
+                    <PrivateValue>{new Date(grant.expires_at * 1000).toLocaleString()}{grant.expires_at <= Date.now() / 1000 ? " (expired)" : ""}</PrivateValue>
+                    : <span className="table-muted">No expiry</span> },
+                  { label: "Granted scopes", cell: grant => <div className="client-scope-list" aria-label={`Granted scopes: ${grant.scopes.join(", ")}`}>
+                    {grant.scopes.map(scope => <span className="client-scope-chip" key={scope}>{scope}</span>)}
+                  </div> },
+                ]}
+                actions={grant => <button className="client-list-action client-remove-action" type="button" onClick={() => void revokeConsent(grant)} disabled={Boolean(consentActionId)}>
+                  <Trash2 aria-hidden="true" />{consentActionId === grant.client_id ? "Revoking…" : "Revoke access"}
+                </button>}
+              />}
           </section>}
 
           {activeTab === "passkeys" && <section className="account-passkeys">
@@ -775,18 +723,22 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
               {accountName && <p className="admin-hint">Sign-in account name: <PrivateValue>{accountName}</PrivateValue>. Save this name in case an older passkey needs account-specific sign-in.</p>}
               {passkeys.length < 2 && !passkeysLoading && <p className="admin-hint">Add a second passkey stored independently, then test signing in with it in a separate browser session.</p>}
               {passkeyMessage && <p className={`passkey-feedback ${passkeyMessageWarning ? "passkey-feedback-warning" : "passkey-feedback-success"}`} role="status">{passkeyMessage}</p>}{passkeyError && <p className="passkey-feedback passkey-feedback-error" role="alert">{passkeyError}</p>}
-              {passkeysLoading ? <p className="admin-hint">Loading passkeys…</p> : passkeys.length === 0 ? <p className="admin-hint">No passkeys are registered.</p> : <div className="admin-table-scroll"><table className="admin-table passkey-table">
-                <thead><tr><th scope="col">Device</th><th scope="col">Added</th><th scope="col">Last used</th><th scope="col">Actions</th></tr></thead>
-                <tbody>{passkeys.map((passkey) => <tr key={passkey.id}>
-                  <td><form id={`rename-passkey-${passkey.id}`} onSubmit={(event) => renamePasskey(event, passkey)}><input aria-label={`Device name for ${passkey.label}`} className="passkey-table-input" value={passkeyDrafts[passkey.id] ?? passkey.label} onChange={(event) => setPasskeyDrafts((current) => ({ ...current, [passkey.id]: event.target.value }))} maxLength={100} required /></form></td>
-                  <td><PrivateValue>{new Date(passkey.created_at * 1000).toLocaleDateString()}</PrivateValue></td>
-                  <td>{passkey.last_used_at ? <PrivateValue>{new Date(passkey.last_used_at * 1000).toLocaleDateString()}</PrivateValue> : <span className="table-muted">Not used yet</span>}</td>
-                  <td><div className="table-actions">
+              {passkeysLoading ? <p className="admin-hint">Loading passkeys…</p> : passkeys.length === 0 ? <p className="admin-hint">No passkeys are registered.</p> :
+                <RecordTable title="Registered devices" className="passkey-table" records={passkeys} rowKey={passkey => passkey.id}
+                  columns={[
+                    { label: "Device", cell: passkey => <form id={`rename-passkey-${passkey.id}`} onSubmit={event => renamePasskey(event, passkey)}>
+                      <input aria-label={`Device name for ${passkey.label}`} className="passkey-table-input" value={passkeyDrafts[passkey.id] ?? passkey.label}
+                        onChange={event => setPasskeyDrafts(current => ({ ...current, [passkey.id]: event.target.value }))} maxLength={100} required />
+                    </form> },
+                    { label: "Added", cell: passkey => <PrivateValue>{new Date(passkey.created_at * 1000).toLocaleDateString()}</PrivateValue> },
+                    { label: "Last used", cell: passkey => passkey.last_used_at ?
+                      <PrivateValue>{new Date(passkey.last_used_at * 1000).toLocaleDateString()}</PrivateValue> : <span className="table-muted">Not used yet</span> },
+                  ]}
+                  actions={passkey => <>
                     <button className="client-list-action" type="submit" form={`rename-passkey-${passkey.id}`} disabled={Boolean(passkeyActionId) || (passkeyDrafts[passkey.id] ?? passkey.label).trim() === passkey.label}>{passkeyActionId === passkey.id ? "Saving…" : "Rename"}</button>
                     <button className="passkey-remove-button" type="button" onClick={() => beginPasskeyRemoval(passkey)} disabled={passkeys.length <= 1 || Boolean(passkeyActionId)}><Trash2 aria-hidden="true" />Remove</button>
-                  </div></td>
-                </tr>)}</tbody>
-              </table></div>}
+                  </>}
+                />}
             </section>
             {removeTarget && <form className="passkey-remove-confirmation" onSubmit={removePasskey}>
               <div><h3>Remove “<PrivateValue>{removeTarget.label}</PrivateValue>”?</h3><p>This permanently removes the passkey from your account. Type <strong>REMOVE</strong> to confirm.</p></div>
@@ -796,11 +748,19 @@ export default function ClientAdmin({ isAdmin = true, defaultTab, accountName = 
           </section>}
         </>}
         {isAdmin && (groupFormOpen || userClaimsReturnGroup) && (!editingGroupId || groupBeingEdited) && <div hidden={activeTab !== "groups" || tabLoading || Boolean(loadError)}>
-          <GroupEditor key={editingGroupId || "new"} group={groupBeingEdited} usersRevision={usersRevision} closeGroupForm={closeGroupForm}
-            onSaved={async () => { setGroups(await api<Group[]>("/api/admin/groups")); closeGroupForm(); }}
-            onMembersSaved={setGroups} openEditUser={openEditUser} />
+          <GroupEditor key={editingGroupId || "new"} group={groupBeingEdited} users={users} closeGroupForm={closeGroupForm}
+            onSaved={() => { closeGroupForm(); reloadTab(); }}
+            onMembersSaved={updateMembers} onReload={reloadMemberships} openEditUser={openEditUser} />
         </div>}
       </section>
+      <aside className="admin-nav-build-info" aria-labelledby="server-version-title">
+        <h2 id="server-version-title">Hanko server</h2>
+        <dl>
+          <div><dt>Version</dt><dd>{session.server?.version ?? "Unknown"}</dd></div>
+          <div><dt>Commit</dt><dd><code>{session.server?.commit && session.server.commit !== "unknown" ? session.server.commit.slice(0, 12) : "Unknown"}</code></dd></div>
+          <div><dt>Build date</dt><dd>{formatBuildDate(session.server?.build_date)}</dd></div>
+        </dl>
+      </aside>
     </div>
   </AdminScene>;
 }

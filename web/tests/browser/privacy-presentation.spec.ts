@@ -27,8 +27,12 @@ test("group names in user claim choices follow the dashboard privacy controls", 
   await expect(name).toHaveCSS("filter", /blur/);
   await checkbox.focus();
   await page.keyboard.press("Tab");
-  await expect(displayName).toBeFocused();
+  const reveal = choice.getByRole("button", { name: "Reveal hidden information" }).filter({ hasText: group.display_name });
+  await expect(reveal).toBeFocused();
+  await expect(reveal).toHaveCSS("filter", "none");
+  await expect(displayName).toHaveAttribute("aria-hidden", "true");
   await page.keyboard.press("Space");
+  await expect(choice.getByRole("button", { name: group.display_name, exact: true })).toBeFocused();
   await expect(displayName).toHaveCSS("filter", "none");
   await expect(name).toHaveCSS("filter", /blur/);
   await expect(checkbox).not.toBeChecked();

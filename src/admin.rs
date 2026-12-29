@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     http::AppState,
+    oidc::valid_custom_claim_name,
     security::{
         BrowserSession, SESSION_SECONDS, create_session, csrf_header_matches, digest, load_session,
         origin_is_valid, random_secret, set_session_cookies, source_ip, try_anonymous_state_slot,
@@ -68,6 +69,7 @@ struct GroupClaimInput {
 struct UpdateUserGroups {
     #[serde(default)]
     groups: Vec<String>,
+    expected_groups: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +91,7 @@ struct UpdateUserClaims {
 struct UpdateGroupMembers {
     #[serde(default)]
     users: Vec<String>,
+    expected_users: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +148,7 @@ struct ConsumeInvitation {
 struct InvitationValidation {
     valid: bool,
     in_progress: bool,
+    resumable: bool,
 }
 
 #[derive(Serialize)]
@@ -260,15 +264,21 @@ async fn list_users(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AdminError> {
     let _admin = require_admin(&state, &headers, false).await?;
-    let rows = sqlx::query("SELECT id, username, display_name, email, invitation_label, is_admin, disabled_at, created_at FROM users WHERE invitation_link_id IS NULL ORDER BY username")
-        .fetch_all(&state.database.pool)
-        .await
-        .map_err(|_| AdminError::internal())?;
+    let rows = sqlx::query(
+        "SELECT id, username, display_name, email, invitation_label, is_admin, disabled_at, created_at,
+            (SELECT json_group_array(name) FROM (
+                SELECT g.name FROM user_groups ug JOIN groups g ON g.id = ug.group_id
+                WHERE ug.user_id = u.id ORDER BY g.name
+            )) AS group_names
+         FROM users u WHERE invitation_link_id IS NULL ORDER BY username",
+    )
+    .fetch_all(&state.database.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
-        let id: String = row.try_get("id").map_err(|_| AdminError::internal())?;
         users.push(serde_json::json!({
-            "id": id,
+            "id": row.try_get::<String, _>("id").map_err(|_| AdminError::internal())?,
             "username": row.try_get::<String, _>("username").map_err(|_| AdminError::internal())?,
             "display_name": row.try_get::<String, _>("display_name").map_err(|_| AdminError::internal())?,
             "email": row.try_get::<Option<String>, _>("email").map_err(|_| AdminError::internal())?,
@@ -276,7 +286,7 @@ async fn list_users(
             "is_admin": row.try_get::<bool, _>("is_admin").map_err(|_| AdminError::internal())?,
             "disabled": row.try_get::<Option<i64>, _>("disabled_at").map_err(|_| AdminError::internal())?.is_some(),
             "created_at": row.try_get::<i64, _>("created_at").map_err(|_| AdminError::internal())?,
-            "groups": user_group_names(&state, &id).await?,
+            "groups": row.try_get::<sqlx::types::Json<Vec<String>>, _>("group_names").map_err(|_| AdminError::internal())?,
         }));
     }
     Ok(Json(Value::Array(users)))
@@ -466,6 +476,33 @@ async fn update_user_claims(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// Both invitation and account editors submit a deduplicated list of group names.
+async fn resolve_group_ids(
+    db: &mut sqlx::SqliteConnection,
+    names: &[String],
+) -> Result<Vec<String>, AdminError> {
+    let ids = sqlx::query_scalar(
+        "SELECT id FROM groups WHERE name IN (SELECT value FROM json_each(?)) ORDER BY id",
+    )
+    .bind(sqlx::types::Json(names))
+    .fetch_all(db)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    if ids.len() != names.len() {
+        return Err(AdminError::bad_request("unknown group"));
+    }
+    Ok(ids)
+}
+
+// Inputs are sorted, unique IDs. Only write the differences so unchanged
+// memberships keep their original timestamps, even on large roster edits.
+fn membership_difference<'a>(ids: &'a [String], other: &[String]) -> Vec<&'a str> {
+    ids.iter()
+        .filter(|id| other.binary_search(id).is_err())
+        .map(String::as_str)
+        .collect()
+}
+
 async fn update_user_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -476,58 +513,66 @@ async fn update_user_groups(
     input.groups.sort();
     input.groups.dedup();
 
+    // Take the write lock before reading the membership snapshot. A concurrent
+    // editor will then see the committed set and can return a useful conflict.
     let mut transaction = state
         .database
         .pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| AdminError::internal())?;
-    let user_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
-        .bind(&user_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| AdminError::internal())?;
+    let user_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND invitation_link_id IS NULL)",
+    )
+    .bind(&user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| AdminError::internal())?;
     if !user_exists {
         return Err(AdminError::user_not_found());
     }
 
-    let mut desired_group_ids = Vec::with_capacity(input.groups.len());
-    for group_name in input.groups {
-        let group_id: Option<String> = sqlx::query_scalar("SELECT id FROM groups WHERE name = ?")
-            .bind(group_name)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|_| AdminError::internal())?;
-        desired_group_ids.push(group_id.ok_or_else(|| AdminError::bad_request("unknown group"))?);
+    // The dashboard replaces a whole set. Reject an outdated edit instead of
+    // silently undoing changes made from the group editor in another session.
+    let current: Vec<(String, String)> = sqlx::query_as(
+        "SELECT g.id, g.name FROM groups g JOIN user_groups ug ON ug.group_id = g.id
+         WHERE ug.user_id = ? ORDER BY g.name",
+    )
+    .bind(&user_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    if let Some(mut expected) = input.expected_groups {
+        expected.sort();
+        expected.dedup();
+        if !current.iter().map(|(_, name)| name).eq(&expected) {
+            return Err(AdminError::conflict(
+                "Group memberships have changed. Reload the groups and review your changes.",
+            ));
+        }
     }
 
-    let current_group_ids: Vec<String> =
-        sqlx::query_scalar("SELECT group_id FROM user_groups WHERE user_id = ?")
+    let desired_group_ids = resolve_group_ids(&mut transaction, &input.groups).await?;
+    let mut current_group_ids: Vec<_> = current.into_iter().map(|(id, _)| id).collect();
+    current_group_ids.sort();
+    let removed = membership_difference(&current_group_ids, &desired_group_ids);
+    let added = membership_difference(&desired_group_ids, &current_group_ids);
+    if !removed.is_empty() {
+        sqlx::query("DELETE FROM user_groups WHERE user_id = ? AND group_id IN (SELECT value FROM json_each(?))")
             .bind(&user_id)
-            .fetch_all(&mut *transaction)
+            .bind(sqlx::types::Json(removed))
+            .execute(&mut *transaction)
             .await
             .map_err(|_| AdminError::internal())?;
-    for group_id in &current_group_ids {
-        if !desired_group_ids.contains(group_id) {
-            sqlx::query("DELETE FROM user_groups WHERE user_id = ? AND group_id = ?")
-                .bind(&user_id)
-                .bind(group_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        }
     }
-    let now = unix_now();
-    for group_id in &desired_group_ids {
-        if !current_group_ids.contains(group_id) {
-            sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) VALUES (?, ?, ?)")
-                .bind(&user_id)
-                .bind(group_id)
-                .bind(now)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        }
+    if !added.is_empty() {
+        sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) SELECT ?, value, ? FROM json_each(?)")
+            .bind(&user_id)
+            .bind(unix_now())
+            .bind(sqlx::types::Json(added))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| AdminError::internal())?;
     }
     transaction
         .commit()
@@ -541,10 +586,18 @@ async fn list_invitations(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AdminError> {
     let _admin = require_admin(&state, &headers, false).await?;
-    let rows = sqlx::query("SELECT id, label, email, max_uses, use_count, created_at, expires_at, revoked_at FROM invitation_links ORDER BY created_at DESC")
-        .fetch_all(&state.database.pool)
-        .await
-        .map_err(|_| AdminError::internal())?;
+    // Count live reservations just as invitation validation does. The cached
+    // pending_count may still include abandoned setups until the next cleanup.
+    let rows = sqlx::query(
+        "SELECT id, label, email, group_names, max_uses, use_count, created_at, expires_at, revoked_at,
+            (SELECT COUNT(*) FROM users u WHERE u.invitation_link_id = i.id
+              AND u.invitation_reserved_until > ?1 AND i.expires_at > ?1 AND i.revoked_at IS NULL) AS pending_count
+         FROM invitation_links i ORDER BY created_at DESC, id",
+    )
+    .bind(unix_now())
+    .fetch_all(&state.database.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
     let invitations = rows
         .into_iter()
         .map(|row| {
@@ -552,8 +605,10 @@ async fn list_invitations(
                 "id": row.try_get::<String, _>("id").map_err(|_| AdminError::internal())?,
                 "label": row.try_get::<String, _>("label").map_err(|_| AdminError::internal())?,
                 "email": row.try_get::<Option<String>, _>("email").map_err(|_| AdminError::internal())?,
+                "groups": row.try_get::<sqlx::types::Json<Vec<String>>, _>("group_names").map_err(|_| AdminError::internal())?,
                 "max_uses": row.try_get::<i64, _>("max_uses").map_err(|_| AdminError::internal())?,
                 "use_count": row.try_get::<i64, _>("use_count").map_err(|_| AdminError::internal())?,
+                "pending_count": row.try_get::<i64, _>("pending_count").map_err(|_| AdminError::internal())?,
                 "created_at": row.try_get::<i64, _>("created_at").map_err(|_| AdminError::internal())?,
                 "expires_at": row.try_get::<i64, _>("expires_at").map_err(|_| AdminError::internal())?,
                 "revoked": row.try_get::<Option<i64>, _>("revoked_at").map_err(|_| AdminError::internal())?.is_some(),
@@ -625,16 +680,7 @@ async fn create_invitation(
             return Err(AdminError::conflict("email already belongs to an account"));
         }
     }
-    for group in &groups {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM groups WHERE name = ?)")
-            .bind(group)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(|_| AdminError::internal())?;
-        if !exists {
-            return Err(AdminError::bad_request("unknown group"));
-        }
-    }
+    resolve_group_ids(&mut transaction, &groups).await?;
 
     let id = Uuid::new_v4().to_string();
     let token = random_secret();
@@ -726,43 +772,31 @@ async fn list_groups(
     headers: HeaderMap,
 ) -> Result<Json<Value>, AdminError> {
     let _admin = require_admin(&state, &headers, false).await?;
-    let rows = sqlx::query("SELECT id, name, display_name, created_at FROM groups ORDER BY name")
-        .fetch_all(&state.database.pool)
-        .await
-        .map_err(|_| AdminError::internal())?;
+    // Aggregate counts before joining claims so each member is counted once.
+    let rows = sqlx::query(
+        "SELECT g.id, g.name, g.display_name, COALESCE(m.member_count, 0) AS member_count,
+            (SELECT json_group_array(json_object(
+                'claim_name', claim_name, 'claim_value', json(claim_value), 'required_scope', required_scope
+            )) FROM (
+                SELECT claim_name, claim_value, required_scope FROM group_claim_mappings
+                WHERE group_id = g.id ORDER BY claim_name
+            )) AS claims
+         FROM groups g LEFT JOIN (
+             SELECT ug.group_id, COUNT(*) AS member_count FROM user_groups ug
+             JOIN users u ON u.id = ug.user_id WHERE u.invitation_link_id IS NULL GROUP BY ug.group_id
+         ) m ON m.group_id = g.id ORDER BY g.name",
+    )
+    .fetch_all(&state.database.pool)
+    .await
+    .map_err(|_| AdminError::internal())?;
     let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
-        let id: String = row.try_get("id").map_err(|_| AdminError::internal())?;
-        let members: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_groups ug JOIN users u ON u.id = ug.user_id WHERE ug.group_id = ? AND u.invitation_link_id IS NULL")
-                .bind(&id)
-                .fetch_one(&state.database.pool)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        let claim_rows = sqlx::query("SELECT claim_name, claim_value, required_scope FROM group_claim_mappings WHERE group_id = ? ORDER BY claim_name")
-            .bind(&id)
-            .fetch_all(&state.database.pool)
-            .await
-            .map_err(|_| AdminError::internal())?;
-        let claims = claim_rows
-            .into_iter()
-            .map(|claim| {
-                let value: String = claim
-                    .try_get("claim_value")
-                    .map_err(|_| AdminError::internal())?;
-                Ok(serde_json::json!({
-                    "claim_name": claim.try_get::<String, _>("claim_name").map_err(|_| AdminError::internal())?,
-                    "claim_value": serde_json::from_str::<Value>(&value).map_err(|_| AdminError::internal())?,
-                    "required_scope": claim.try_get::<String, _>("required_scope").map_err(|_| AdminError::internal())?,
-                }))
-            })
-            .collect::<Result<Vec<_>, AdminError>>()?;
         groups.push(serde_json::json!({
-            "id": id,
+            "id": row.try_get::<String, _>("id").map_err(|_| AdminError::internal())?,
             "name": row.try_get::<String, _>("name").map_err(|_| AdminError::internal())?,
             "display_name": row.try_get::<String, _>("display_name").map_err(|_| AdminError::internal())?,
-            "member_count": members,
-            "claims": claims,
+            "member_count": row.try_get::<i64, _>("member_count").map_err(|_| AdminError::internal())?,
+            "claims": row.try_get::<sqlx::types::Json<Vec<Value>>, _>("claims").map_err(|_| AdminError::internal())?,
         }));
     }
     Ok(Json(Value::Array(groups)))
@@ -781,7 +815,7 @@ async fn update_group_members(
     let mut transaction = state
         .database
         .pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| AdminError::internal())?;
     let group_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM groups WHERE id = ?)")
@@ -793,45 +827,55 @@ async fn update_group_members(
         return Err(AdminError::group_not_found());
     }
 
-    for user_id in &input.users {
-        let user_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
-                .bind(user_id)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        if !user_exists {
-            return Err(AdminError::bad_request("unknown user"));
+    // The directory excludes pending accounts. Replacing the visible members
+    // must preserve the group assignments reserved by unfinished invitations.
+    let current_user_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT ug.user_id FROM user_groups ug JOIN users u ON u.id = ug.user_id
+         WHERE ug.group_id = ? AND u.invitation_link_id IS NULL ORDER BY ug.user_id",
+    )
+    .bind(&group_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    if let Some(mut expected) = input.expected_users {
+        expected.sort();
+        expected.dedup();
+        if expected != current_user_ids {
+            return Err(AdminError::conflict(
+                "The members of this group have changed. Reload members and review your changes.",
+            ));
         }
     }
 
-    let current_user_ids: Vec<String> =
-        sqlx::query_scalar("SELECT user_id FROM user_groups WHERE group_id = ?")
+    let valid_users: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE invitation_link_id IS NULL
+         AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(sqlx::types::Json(&input.users))
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| AdminError::internal())?;
+    if valid_users != input.users.len() as i64 {
+        return Err(AdminError::bad_request("unknown user"));
+    }
+    let removed = membership_difference(&current_user_ids, &input.users);
+    let added = membership_difference(&input.users, &current_user_ids);
+    if !removed.is_empty() {
+        sqlx::query("DELETE FROM user_groups WHERE group_id = ? AND user_id IN (SELECT value FROM json_each(?))")
             .bind(&group_id)
-            .fetch_all(&mut *transaction)
+            .bind(sqlx::types::Json(removed))
+            .execute(&mut *transaction)
             .await
             .map_err(|_| AdminError::internal())?;
-    for user_id in &current_user_ids {
-        if !input.users.contains(user_id) {
-            sqlx::query("DELETE FROM user_groups WHERE user_id = ? AND group_id = ?")
-                .bind(user_id)
-                .bind(&group_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        }
     }
-    let now = unix_now();
-    for user_id in &input.users {
-        if !current_user_ids.contains(user_id) {
-            sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) VALUES (?, ?, ?)")
-                .bind(user_id)
-                .bind(&group_id)
-                .bind(now)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| AdminError::internal())?;
-        }
+    if !added.is_empty() {
+        sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) SELECT value, ?, ? FROM json_each(?)")
+            .bind(&group_id)
+            .bind(unix_now())
+            .bind(sqlx::types::Json(added))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| AdminError::internal())?;
     }
     transaction
         .commit()
@@ -1255,7 +1299,7 @@ async fn create_client(
     }
     let mut seen_claims = std::collections::HashSet::new();
     for claim in input.claims {
-        if !valid_claim_name(&claim.claim_name)
+        if !valid_custom_claim_name(&claim.claim_name)
             || !seen_claims.insert(claim.claim_name.clone())
             || !valid_json_pointer(&claim.user_attribute_path)
         {
@@ -1332,7 +1376,7 @@ async fn update_client(
     scopes.dedup();
     let mut seen_claims = std::collections::HashSet::new();
     for claim in &input.claims {
-        if !valid_claim_name(&claim.claim_name)
+        if !valid_custom_claim_name(&claim.claim_name)
             || !seen_claims.insert(claim.claim_name.clone())
             || !valid_json_pointer(&claim.user_attribute_path)
         {
@@ -1422,15 +1466,14 @@ async fn update_client(
         .await
         .map_err(|_| AdminError::internal())?;
 
-    for table in [
-        "client_redirect_uris",
-        "client_post_logout_uris",
-        "client_scopes",
-        "client_allowed_groups",
-        "client_claim_mappings",
+    for query in [
+        "DELETE FROM client_redirect_uris WHERE client_id = ?",
+        "DELETE FROM client_post_logout_uris WHERE client_id = ?",
+        "DELETE FROM client_scopes WHERE client_id = ?",
+        "DELETE FROM client_allowed_groups WHERE client_id = ?",
+        "DELETE FROM client_claim_mappings WHERE client_id = ?",
     ] {
-        let query = format!("DELETE FROM {table} WHERE client_id = ?");
-        sqlx::query(&query)
+        sqlx::query(query)
             .bind(&client_id)
             .execute(&mut *transaction)
             .await
@@ -1575,41 +1618,49 @@ async fn validate_invitation(
     {
         return Err(AdminError::rate_limited());
     }
-    let (valid, in_progress) = if (32..=128).contains(&input.token.len()) {
+    let (valid, in_progress, resumable) = if (32..=128).contains(&input.token.len()) {
         let now = unix_now();
-        let token_hash = digest(&input.token);
-        sqlx::query_as::<_, (bool, bool)>(
+        // A full invitation can have reservations in several browsers. Only
+        // resume the setup session that belongs to this particular link.
+        let setup_user = load_session(&headers, &state.database)
+            .await
+            .map_err(|_| AdminError::internal())?
+            .filter(|session| session.setup_only)
+            .map(|session| session.user_id);
+        sqlx::query_as::<_, (bool, bool, bool)>(
             "SELECT EXISTS(
                 SELECT 1 FROM invitation_links
-                WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
-                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?) < max_uses
+                WHERE token_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2
+                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?2) < max_uses
             ) OR EXISTS(
                 SELECT 1 FROM enrollment_invitations
-                WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?
+                WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
                     AND EXISTS (SELECT 1 FROM users WHERE users.id = enrollment_invitations.user_id AND users.disabled_at IS NULL)
                     AND NOT EXISTS (SELECT 1 FROM passkeys WHERE passkeys.user_id = enrollment_invitations.user_id)
             ), EXISTS(
                 SELECT 1 FROM invitation_links
-                WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                WHERE token_hash = ?1 AND revoked_at IS NULL AND expires_at > ?2
                     AND use_count < max_uses
-                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?) >= max_uses
+                    AND use_count + (SELECT COUNT(*) FROM users WHERE users.invitation_link_id = invitation_links.id AND users.invitation_reserved_until > ?2) >= max_uses
+            ), EXISTS(
+                SELECT 1 FROM users u JOIN invitation_links i ON i.id = u.invitation_link_id
+                WHERE u.id = ?3 AND i.token_hash = ?1 AND i.revoked_at IS NULL
+                    AND i.expires_at > ?2 AND u.invitation_reserved_until > ?2
+            ) OR EXISTS(
+                SELECT 1 FROM enrollment_invitations
+                WHERE user_id = ?3 AND token_hash = ?1 AND consumed_at IS NOT NULL AND expires_at > ?2
             )",
         )
-        .bind(&token_hash)
+        .bind(digest(&input.token))
         .bind(now)
-        .bind(now)
-        .bind(&token_hash)
-        .bind(now)
-        .bind(&token_hash)
-        .bind(now)
-        .bind(now)
+        .bind(setup_user)
         .fetch_one(&state.database.pool)
         .await
         .map_err(|_| AdminError::internal())?
     } else {
-        (false, false)
+        (false, false, false)
     };
-    if !valid && !in_progress {
+    if !valid && !in_progress && !resumable {
         tracing::warn!(
             endpoint = "/api/invitations/validate",
             token_length = input.token.len(),
@@ -1617,7 +1668,12 @@ async fn validate_invitation(
             "invitation is invalid, expired, revoked, or unavailable"
         );
     }
-    Ok(Json(InvitationValidation { valid, in_progress }).into_response())
+    Ok(Json(InvitationValidation {
+        valid,
+        in_progress,
+        resumable,
+    })
+    .into_response())
 }
 
 async fn consume_invitation(
@@ -1782,14 +1838,6 @@ async fn require_admin(
     Ok(session)
 }
 
-async fn user_group_names(state: &AppState, user_id: &str) -> Result<Vec<String>, AdminError> {
-    sqlx::query_scalar("SELECT g.name FROM groups g JOIN user_groups ug ON ug.group_id = g.id WHERE ug.user_id = ? ORDER BY g.name")
-        .bind(user_id)
-        .fetch_all(&state.database.pool)
-        .await
-        .map_err(|_| AdminError::internal())
-}
-
 fn normalize_name(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase();
     (!value.is_empty()
@@ -1815,54 +1863,13 @@ fn valid_registered_uri(value: &str) -> bool {
     }
 }
 
-fn valid_claim_name(value: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "iss",
-        "sub",
-        "aud",
-        "exp",
-        "nbf",
-        "iat",
-        "jti",
-        "auth_time",
-        "nonce",
-        "azp",
-        "at_hash",
-        "client_id",
-        "token_use",
-        "scope",
-        "name",
-        "preferred_username",
-        "profile",
-        "given_name",
-        "family_name",
-        "nickname",
-        "website",
-        "locale",
-        "zoneinfo",
-        "email",
-        "email_verified",
-        "picture",
-        "address",
-        "phone_number",
-        "phone_number_verified",
-        "groups",
-    ];
-    !value.is_empty()
-        && value.len() <= 100
-        && !RESERVED.contains(&value)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
 fn validate_group_claims(claims: &[GroupClaimInput]) -> Result<(), AdminError> {
     if claims.len() > 100 {
         return Err(AdminError::bad_request("too many group claims"));
     }
     let mut seen_claims = std::collections::HashSet::new();
     for claim in claims {
-        if !valid_claim_name(&claim.claim_name) || !seen_claims.insert(&claim.claim_name) {
+        if !valid_custom_claim_name(&claim.claim_name) || !seen_claims.insert(&claim.claim_name) {
             return Err(AdminError::bad_request(
                 "invalid or duplicate group claim name",
             ));
@@ -1885,7 +1892,7 @@ fn validate_user_claims(claims: &[UserClaimInput]) -> Result<(), AdminError> {
     let mut seen_claims = std::collections::HashSet::new();
     for claim in claims {
         let name = claim.claim_name.trim();
-        if !valid_claim_name(name) || !seen_claims.insert(name) {
+        if !valid_custom_claim_name(name) || !seen_claims.insert(name) {
             return Err(AdminError::bad_request(
                 "invalid or duplicate user claim name",
             ));
@@ -1950,9 +1957,9 @@ mod tests {
 
     #[test]
     fn custom_claim_mappings_reject_reserved_claims_and_bad_pointers() {
-        assert!(valid_claim_name("department"));
-        assert!(!valid_claim_name("sub"));
-        assert!(!valid_claim_name("groups"));
+        assert!(valid_custom_claim_name("department"));
+        assert!(!valid_custom_claim_name("sub"));
+        assert!(!valid_custom_claim_name("groups"));
         assert!(valid_json_pointer("/organization/name"));
         assert!(valid_json_pointer("/a~0b"));
         assert!(!valid_json_pointer("not/a/pointer"));

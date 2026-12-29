@@ -319,10 +319,10 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response();
-        if let Some(seconds) = retry_after_seconds {
-            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
+        if let Some(seconds) = retry_after_seconds
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
         }
         response
     }
@@ -373,25 +373,9 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
             tracing::info_span!("http_request", method = %request.method(), path = %request.uri().path())
         }))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        ))
         .with_state(state);
 
-    if base_path.is_empty() {
+    let app = if base_path.is_empty() {
         app
     } else {
         let slashless_path = base_path.clone();
@@ -415,7 +399,39 @@ pub fn router(state: AppState) -> Router {
             // the prefix.
             .nest(&base_path, app.clone())
             .fallback_service(app)
-    }
+    };
+
+    // Cover the prefix redirect and both proxy layouts. Keep explicit cache
+    // lifetimes on public resources such as generated profile pictures.
+    app.layer(SetResponseHeaderLayer::if_not_present(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(concat!(
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; ",
+            "form-action 'self'; script-src 'self'; style-src 'self'; ",
+            // The UI's paper texture is an embedded SVG.
+            "img-src 'self' data:; connect-src 'self'"
+        )),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    ))
 }
 
 async fn health() -> impl IntoResponse {
@@ -1783,7 +1799,7 @@ mod tests {
     }
 
     async fn test_app_with_database(config: Config) -> (Router, Database) {
-        let database = Database::connect("sqlite::memory:").await.unwrap();
+        let database = Database::connect(&config.database_url).await.unwrap();
         let signing_keys = SigningKeys::initialize(database.clone(), [5_u8; 32])
             .await
             .unwrap();
@@ -1802,6 +1818,67 @@ mod tests {
             anonymous_request_limiter: crate::security::AnonymousRequestLimiter::default(),
         });
         (app, database)
+    }
+
+    fn assert_response_protections(response: &Response, cache_control: &str) {
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], cache_control);
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            headers["permissions-policy"],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        for directive in [
+            "default-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'self'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "img-src 'self' data:",
+            "connect-src 'self'",
+        ] {
+            assert!(
+                policy.split(';').any(|item| item.trim() == directive),
+                "{directive}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_headers_preserve_only_explicit_public_caching() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        admin_cookies(&database).await;
+        for (path, status, cache) in [
+            ("/", StatusCode::OK, "no-store"),
+            ("/api/setup-status", StatusCode::OK, "no-store"),
+            (
+                "/api/users/admin/picture.svg",
+                StatusCode::OK,
+                "public, max-age=300",
+            ),
+            (
+                "/api/users/missing/picture.svg",
+                StatusCode::NOT_FOUND,
+                "no-store",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_response_protections(&response, cache);
+        }
     }
 
     #[tokio::test]
@@ -2010,6 +2087,349 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_lists_keep_members_counts_and_typed_claims_separate() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        sqlx::query("INSERT INTO users (id, username, display_name, created_at, updated_at) VALUES ('b', 'bob', 'Bob', 0, 0), ('c', 'cara', 'Cara', 0, 0)")
+            .execute(&database.pool).await.unwrap();
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('a', 'writers', 'Writers', 0), ('b', 'audio', 'Audio', 0), ('c', 'books', 'Books', 0)")
+            .execute(&database.pool).await.unwrap();
+        sqlx::query("INSERT INTO user_groups (user_id, group_id, created_at) VALUES ('admin', 'a', 0), ('admin', 'b', 0), ('b', 'b', 0)")
+            .execute(&database.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO group_claim_mappings (group_id, claim_name, claim_value, required_scope)
+            VALUES ('b', 'titles', '["Player",true,2]', 'groups'), ('b', 'level', '{"id":3}', 'profile'), ('a', 'level', '"editor"', 'groups')"#)
+            .execute(&database.pool).await.unwrap();
+        let users = response_json(
+            browser_request(
+                &app,
+                "GET",
+                "/api/admin/users",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(users[0]["groups"], serde_json::json!(["audio", "writers"]));
+        assert_eq!(users[1]["groups"], serde_json::json!(["audio"]));
+        assert_eq!(users[2]["groups"], serde_json::json!([]));
+        let groups = response_json(
+            browser_request(
+                &app,
+                "GET",
+                "/api/admin/groups",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(groups[0]["name"], "audio");
+        assert_eq!(groups[0]["member_count"], 2);
+        assert_eq!(
+            groups[0]["claims"],
+            serde_json::json!([
+                {"claim_name":"level","claim_value":{"id":3},"required_scope":"profile"},
+                {"claim_name":"titles","claim_value":["Player",true,2],"required_scope":"groups"},
+            ])
+        );
+        assert_eq!(groups[1]["member_count"], 0);
+        assert_eq!(groups[1]["claims"], serde_json::json!([]));
+        assert_eq!(groups[2]["member_count"], 1);
+        assert_eq!(groups[2]["claims"][0]["claim_value"], "editor");
+        let members = "/api/admin/groups/b/members";
+        for (body, status) in [
+            (
+                serde_json::json!({"users":["c"], "expected_users":["b"]}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                serde_json::json!({"users":["missing"], "expected_users":["b","admin"]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"users":["c","b"], "expected_users":["b","admin"]}),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                serde_json::json!({"users":[], "expected_users":["b","c"]}),
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            assert_eq!(
+                browser_request(&app, "PUT", members, &admin, body)
+                    .await
+                    .status(),
+                status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn user_memberships_reject_stale_edits_and_unknown_groups_atomically() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('g1', 'books', 'Books', 0), ('g2', 'film', 'Film', 0)")
+            .execute(&database.pool).await.unwrap();
+
+        let path = "/api/admin/users/admin/groups";
+        for (body, status) in [
+            (
+                serde_json::json!({"groups":["film"], "expected_groups":[]}),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                serde_json::json!({"groups":["books"], "expected_groups":[]}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                serde_json::json!({"groups":["missing"], "expected_groups":["film"]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"groups":["books","film"], "expected_groups":["film"]}),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                serde_json::json!({"groups":[], "expected_groups":["film","books"]}),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                serde_json::json!({"groups":["books"]}),
+                StatusCode::NO_CONTENT,
+            ),
+        ] {
+            let response = browser_request(&app, "PUT", path, &admin, body).await;
+            assert_eq!(response.status(), status);
+        }
+        let users = response_json(
+            browser_request(
+                &app,
+                "GET",
+                "/api/admin/users",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(users[0]["groups"], serde_json::json!(["books"]));
+    }
+
+    #[tokio::test]
+    async fn bulk_roster_updates_keep_existing_membership_dates() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        let accounts: Vec<_> = (0..600).map(|id| format!("person-{id}")).collect();
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, created_at, updated_at)
+            SELECT value, value, value, 0, 0 FROM json_each(?)",
+        )
+        .bind(sqlx::types::Json(&accounts))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('g', 'team', 'Team', 0)")
+            .execute(&database.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO user_groups (user_id, group_id, created_at)
+            SELECT value, 'g', 1 FROM json_each(?)",
+        )
+        .bind(sqlx::types::Json(&accounts[..400]))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+        let response = browser_request(
+            &app,
+            "PUT",
+            "/api/admin/groups/g/members",
+            &admin,
+            serde_json::json!({"users": &accounts[200..], "expected_users": &accounts[..400]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (total, retained): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), SUM(created_at = 1) FROM user_groups WHERE group_id = 'g'",
+        )
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!((total, retained), (400, 200));
+    }
+
+    #[tokio::test]
+    async fn concurrent_membership_editors_detect_the_other_commit() {
+        // A file-backed database uses multiple connections, like a deployment.
+        let path = std::env::temp_dir().join(format!("hanko-{}.sqlite", Uuid::new_v4()));
+        let mut config = local_config();
+        config.database_url = format!("sqlite://{}", path.display());
+        let (app, database) = test_app_with_database(config).await;
+        let admin = admin_cookies(&database).await;
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('g', 'team', 'Team', 0)")
+            .execute(&database.pool).await.unwrap();
+        let (account, group) = tokio::join!(
+            browser_request(
+                &app,
+                "PUT",
+                "/api/admin/users/admin/groups",
+                &admin,
+                serde_json::json!({"groups":["team"], "expected_groups":[]}),
+            ),
+            browser_request(
+                &app,
+                "PUT",
+                "/api/admin/groups/g/members",
+                &admin,
+                serde_json::json!({"users":["admin"], "expected_users":[]}),
+            ),
+        );
+        database.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+        let mut outcomes = [account.status(), group.status()];
+        outcomes.sort();
+        assert_eq!(outcomes, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
+    }
+
+    #[tokio::test]
+    async fn admin_directory_preserves_pending_members_and_reports_live_invite_reservations() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        sqlx::query("INSERT INTO groups (id, name, display_name, created_at) VALUES ('g', 'staff', 'Staff', 0)")
+            .execute(&database.pool).await.unwrap();
+        let path = "/api/admin/invitations";
+        let invite = response_json(browser_request(&app, "POST", path, &admin, serde_json::json!({
+            "label":"Studio", "max_uses":2, "expires_in":1, "expires_unit":"hours", "groups":["staff"]
+        })).await).await;
+        let token = invite["enrollment_url"]
+            .as_str()
+            .unwrap()
+            .split("enroll=")
+            .nth(1)
+            .unwrap();
+        let pending = browser_request(
+            &app,
+            "POST",
+            "/api/invitations/consume",
+            "",
+            serde_json::json!({"token":token}),
+        )
+        .await;
+        assert_eq!(pending.status(), StatusCode::OK);
+        let setup = response_cookies(&pending);
+        let save = browser_request(
+            &app,
+            "PUT",
+            "/api/admin/groups/g/members",
+            &admin,
+            serde_json::json!({"users":["admin"]}),
+        )
+        .await;
+        assert_eq!(save.status(), StatusCode::NO_CONTENT);
+        let assigned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_groups WHERE group_id = 'g'")
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+        assert_eq!(assigned, 2);
+        let groups = response_json(
+            browser_request(
+                &app,
+                "GET",
+                "/api/admin/groups",
+                &admin,
+                serde_json::json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(groups[0]["member_count"], 1);
+
+        // Simulate an abandoned reservation that cleanup hasn't removed yet.
+        sqlx::query("UPDATE invitation_links SET pending_count = 2")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let list =
+            response_json(browser_request(&app, "GET", path, &admin, serde_json::json!({})).await)
+                .await;
+        assert_eq!(list[0]["groups"], serde_json::json!(["staff"]));
+        assert_eq!(list[0]["pending_count"], 1);
+        assert_eq!(list[0]["use_count"], 0);
+        assert!(list[0].get("enrollment_url").is_none());
+        assert!(list[0].get("token_hash").is_none());
+        let revoke = format!("{path}/{}/revoke", invite["id"].as_str().unwrap());
+        let response = browser_request(&app, "POST", &revoke, &admin, serde_json::json!({})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let list =
+            response_json(browser_request(&app, "GET", path, &admin, serde_json::json!({})).await)
+                .await;
+        assert_eq!(list[0]["revoked"], true);
+        assert_eq!(list[0]["pending_count"], 0);
+        let identity = response_json(
+            browser_request(&app, "GET", "/api/session", &setup, serde_json::json!({})).await,
+        )
+        .await;
+        assert_eq!(identity["authenticated"], false);
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_setup_session_can_resume_an_invitation() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        let admin = admin_cookies(&database).await;
+        let mut tokens = Vec::new();
+        for uses in [1, 2] {
+            let response = browser_request(
+                &app,
+                "POST",
+                "/api/admin/invitations",
+                &admin,
+                serde_json::json!({"label":"Test", "max_uses":uses, "expires_in":1, "expires_unit":"hours"}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let invite = response_json(response).await;
+            let (_, token) = invite["enrollment_url"]
+                .as_str()
+                .unwrap()
+                .split_once("enroll=")
+                .unwrap();
+            tokens.push(token.to_owned());
+        }
+        let mut setups = Vec::new();
+        for token in &tokens {
+            let response = browser_request(
+                &app,
+                "POST",
+                "/api/invitations/consume",
+                "",
+                serde_json::json!({"token":token}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            setups.push(response_cookies(&response));
+        }
+        for (index, token) in tokens.iter().enumerate() {
+            for cookies in ["", &admin, &setups[0], &setups[1]] {
+                let response = browser_request(
+                    &app,
+                    "POST",
+                    "/api/invitations/validate",
+                    cookies,
+                    serde_json::json!({"token":token}),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                let status = response_json(response).await;
+                assert_eq!(status["valid"], index == 1);
+                assert_eq!(status["in_progress"], index == 0);
+                assert_eq!(status["resumable"], cookies == setups[index]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_invitation_requests_preserve_existing_login_cookies() {
         let (app, database) = test_app_with_database(local_config()).await;
         let cookies = admin_cookies(&database).await;
@@ -2206,6 +2626,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), status, "{uri}");
+                assert_response_protections(&response, "no-store");
                 assert!(
                     response.headers()[header::CONTENT_TYPE]
                         .to_str()
@@ -2239,6 +2660,7 @@ mod tests {
             .unwrap();
         assert_eq!(slash.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(slash.headers()[header::LOCATION], "/hanko?request_id=abc");
+        assert_response_protections(&slash, "no-store");
 
         let page = app
             .clone()

@@ -52,7 +52,7 @@ test("group membership drafts survive a visit to a member's claim editor", async
   await expect(page.getByRole("checkbox", { name: "Toggle bob in Team draft" })).toBeChecked();
   const saved = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/team/members"));
   await page.getByRole("button", { name: "Save members" }).click();
-  expect((await saved).postDataJSON()).toEqual({ users: ["bob"] });
+  expect((await saved).postDataJSON()).toEqual({ users: ["bob"], expected_users: [] });
 });
 
 test("invitation creation shows the returned link and can start a fresh draft", async ({ page }) => {
@@ -115,4 +115,57 @@ test("removing a client scope keeps affected claim mappings visible for correcti
   expect((await saved).postDataJSON()).toMatchObject({
     scopes: ["openid"], claims: [{ ...claim, required_scope: "openid" }],
   });
+});
+
+test("one-time credentials survive a failed list refresh and are cleared on leaving the screen", async ({ page }) => {
+  await mockApi(page);
+  let created = 0;
+  let available = true;
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+  });
+  await page.route("**/api/admin/clients", route => {
+    if (route.request().method() === "POST") {
+      created++;
+      available = false;
+      return route.fulfill({ json: { ...client, client_secret: "one-time-value" } });
+    }
+    return available ? route.fulfill({ json: [client] }) : route.fulfill({ status: 503, json: { error: "Clients unavailable" } });
+  });
+  await page.goto("/admin/clients/clients/new");
+  await page.getByLabel("Application name", { exact: true }).fill("Confidential app");
+  await page.locator("textarea").first().fill("https://app.example/callback");
+  await page.getByRole("button", { name: "Create OIDC client" }).click();
+  const panel = page.getByRole("region", { name: "Client created" });
+  await expect(panel).toBeFocused();
+  await expect(page.getByRole("alert")).toHaveText("Clients unavailable");
+  const secret = panel.getByRole("textbox", { name: "Client secret" });
+  await expect(secret).toHaveValue("one-time-value");
+  await panel.getByRole("button", { name: "Copy Client secret" }).click();
+  await expect(panel.getByRole("alert")).toContainText("copy it manually");
+  await secret.focus();
+  expect(await secret.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([0, "one-time-value".length]);
+  available = true;
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.getByRole("table", { name: "Registered clients" })).toBeVisible();
+  await expect(secret).toHaveValue("one-time-value");
+  expect(created).toBe(1);
+  await page.getByRole("link", { name: "Users", exact: true }).click();
+  await expect(page.getByRole("table", { name: "Accounts" })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("table", { name: "Registered clients" })).toBeVisible();
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator('input[value="one-time-value"]')).toHaveCount(0);
+});
+
+test("unavailable editor links offer retry and a way back to their directory", async ({ page }) => {
+  await mockApi(page);
+  for (const [section, noun] of [["groups", "group"], ["clients", "client"], ["users", "user"]]) {
+    await page.goto(`/admin/clients/${section}/missing/edit`);
+    await expect(page.getByRole("alert")).toContainText(`This ${noun} is unavailable`);
+    await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    await page.getByRole("button", { name: `Back to ${section}` }).click();
+    await expect(page).toHaveURL(`/admin/clients/${section}`);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  }
 });

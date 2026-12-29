@@ -13,11 +13,28 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
   await page.locator('input[type="password"]').fill("browser-test-bootstrap");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "OIDC information" })).toBeVisible();
+  await page.getByPlaceholder("Used as preferred_username").fill("browser-admin");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Create your Hanko" })).toBeVisible();
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await page.getByRole("button", { name: "Register passkey", exact: true }).click();
   await expect(page).toHaveURL(/\/account\/profile$/);
+
+  for (const byName of [false, true]) {
+    await test.step(byName ? "sign in by account name" : "sign in with a discoverable passkey", async () => {
+      await context.clearCookies();
+      await page.goto("/account/profile");
+      if (byName) {
+        await page.getByRole("button", { name: "Passkey not listed? Use account name" }).click();
+        await page.getByLabel("Account name or email").fill("browser-admin");
+      }
+      await page.getByRole("button", { name: "Sign in with passkey", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Your profile", exact: true })).toBeVisible();
+      expect(await (await context.request.get("/api/session")).json()).toMatchObject({
+        authenticated: true, is_admin: true, username: "browser-admin", setup_only: false,
+      });
+    });
+  }
 
   const csrf = (await context.cookies()).find(cookie => cookie.name === "hanko_csrf")!.value;
   const callback = "http://127.0.0.1:5179/tests/browser/client.html";
@@ -82,6 +99,70 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
   const completedInvite = await createInvite("one-use recovery invite");
   const otherInvite = await createInvite("second valid invite");
 
+  // This is the one initialized test server. Exercise the dashboard while the
+  // bootstrap administrator is still signed in, before switching accounts.
+  await test.step("manage the same membership from the account and group editors", async () => {
+    await page.goto("/admin/clients/groups");
+    await page.getByRole("button", { name: "Add a group" }).click();
+    await page.getByLabel("Group name").fill("reviewers");
+    await page.getByLabel("Display name").fill("Review team");
+    await page.getByRole("button", { name: "Create group" }).click();
+    await expect(page.getByRole("row").filter({ hasText: "reviewers" })).toBeVisible();
+    await page.getByRole("link", { name: "Users", exact: true }).click();
+    await page.getByRole("button", { name: "Edit user" }).click();
+    await page.getByRole("button", { name: "Manage groups" }).click();
+    await page.getByRole("dialog").getByRole("checkbox", { name: "Review team reviewers" }).check();
+    await page.getByRole("button", { name: "Save groups" }).click();
+    await expect(page.getByText("Group memberships saved.")).toBeVisible();
+    await page.reload();
+    await expect(page.locator(".membership-names").getByText("reviewers", { exact: true })).toBeVisible();
+    await page.getByRole("link", { name: "Groups", exact: true }).click();
+    await page.getByRole("row").filter({ hasText: "reviewers" }).getByRole("button", { name: "Edit" }).click();
+    const member = page.getByRole("checkbox", { name: /in Review team/ });
+    await expect(member).toBeChecked();
+    await member.uncheck();
+    await page.getByRole("button", { name: "Save members" }).click();
+    await expect(page.getByText("Members saved.")).toBeVisible();
+    const accounts = await (await context.request.get("/api/admin/users")).json();
+    expect(accounts).toMatchObject([{ groups: [] }]);
+  });
+
+  await test.step("create, revoke, and remove a group invite without affecting other links", async () => {
+    await page.getByRole("link", { name: "Users", exact: true }).click();
+    await page.getByRole("button", { name: "Create an invite" }).click();
+    await page.getByLabel("Admin-only user label").fill("Review invitations");
+    await page.getByRole("checkbox", { name: "Review team reviewers" }).check();
+    await page.getByRole("button", { name: "Create invite link" }).click();
+    await expect(page.getByRole("heading", { name: "Invite link ready" })).toBeVisible();
+    await page.getByRole("button", { name: "Back to users" }).click();
+    const invite = page.getByRole("row").filter({ hasText: "Review invitations" });
+    await expect(invite).toContainText("reviewers");
+    await invite.getByRole("button", { name: "Revoke" }).click();
+    await page.getByRole("button", { name: "Revoke link" }).click();
+    await expect(invite).toContainText("Revoked");
+    await page.reload();
+    await expect(invite).toContainText("Revoked");
+    await invite.getByRole("button", { name: "Remove invite" }).click();
+    await page.getByRole("button", { name: "Remove link" }).click();
+    await expect(invite).toHaveCount(0);
+    const links = await (await context.request.get("/api/admin/invitations")).json();
+    expect(links).toHaveLength(2);
+  });
+
+  await test.step("confirm passkey changes with the current authenticator", async () => {
+    await page.goto("/account/passkeys");
+    const remove = page.getByRole("button", { name: "Remove", exact: true });
+    await expect(remove).toBeDisabled();
+    await page.getByRole("button", { name: "Add passkey", exact: true }).click();
+    await expect(remove).toHaveCount(2);
+    await remove.first().click();
+    await page.getByPlaceholder("Type REMOVE").fill("REMOVE");
+    await page.getByRole("button", { name: "Remove passkey", exact: true }).click();
+    await expect(page.getByText("Passkey removed.", { exact: true })).toBeVisible();
+    await expect(remove).toBeDisabled();
+    expect(await (await context.request.get("/api/passkeys")).json()).toHaveLength(1);
+  });
+
   let failSetupStatus = false;
   let registrationVerifications = 0;
   await page.route("**/api/setup-status", async route => {
@@ -100,6 +181,8 @@ test("OIDC sign-in and invitation recovery work against the initialized backend"
 
   await page.goto(completedInvite.enrollment_url);
   await expect(page.getByRole("heading", { name: "Set up your account" })).toBeVisible();
+  await expect(page.getByPlaceholder("Used as preferred_username")).toBeEmpty();
+  await expect(page).toHaveURL(completedInvite.enrollment_url);
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Create your Hanko" })).toBeVisible();
   await page.getByRole("button", { name: "Continue", exact: true }).click();

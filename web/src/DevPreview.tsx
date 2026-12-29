@@ -1,4 +1,5 @@
 import App from "./App";
+import { EXPIRY_UNIT_SECONDS } from "./lib/directory";
 import { Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import "./styles.css";
@@ -81,15 +82,16 @@ const users: PreviewUser[] = [
   { id: "usr_04", username: "former-member", display_name: "Former member", email: "former@example.com", invitation_label: null, is_admin: false, disabled: true, created_at: 1_764_000_000, groups: ["media-users"], claims: [] },
 ];
 
+const now = Math.floor(Date.now() / 1000);
 const invitations = [
-  { id: "inv_01", label: "Design team", email: "sana.lee@example.com", max_uses: 1, use_count: 1, created_at: 1_790_517_600, expires_at: 1_793_109_600, revoked: false },
-  { id: "inv_02", label: "Community event", email: null, max_uses: 10, use_count: 3, created_at: 1_790_517_600, expires_at: 1_791_122_400, revoked: false },
+  { id: "inv_01", label: "Design team", email: "sana.lee@example.com", groups: ["staff"], max_uses: 1, use_count: 1, pending_count: 0, created_at: now - 3600, expires_at: now + 86400, revoked: false },
+  { id: "inv_02", label: "Community event", email: null, groups: ["media-users"], max_uses: 10, use_count: 3, pending_count: 1, created_at: now - 7200, expires_at: now + 1800, revoked: false },
 ];
 
 const groups: PreviewGroup[] = [
-  { id: "grp_01", name: "media-users", display_name: "Media users", member_count: 4, claims: [{ claim_name: "role", claim_value: "media-user", required_scope: "groups" }] },
+  { id: "grp_01", name: "media-users", display_name: "Media users", member_count: 2, claims: [{ claim_name: "role", claim_value: "media-user", required_scope: "groups" }] },
   { id: "grp_02", name: "administrators", display_name: "Administrators", member_count: 1, claims: [{ claim_name: "role", claim_value: "administrator", required_scope: "groups" }] },
-  { id: "grp_03", name: "staff", display_name: "Staff", member_count: 6, claims: [] },
+  { id: "grp_03", name: "staff", display_name: "Staff", member_count: 1, claims: [] },
 ];
 
 const signingKeys = [
@@ -218,8 +220,7 @@ function installPreviewApi() {
         return jsonResponse({ error: "group is assigned to a client; remove it from client access policies first" }, 409);
       }
       previewGroups = previewGroups.filter((item) => item.id !== groupId);
-      const initialGroupIndex = groups.findIndex((item) => item.id === groupId);
-      if (initialGroupIndex >= 0) groups.splice(initialGroupIndex, 1);
+      for (const invite of previewInvitations) invite.groups = invite.groups.filter(name => name !== group.name);
       for (const user of users) user.groups = user.groups.filter((name) => name !== group.name);
       return jsonResponse({});
     }
@@ -248,7 +249,7 @@ function installPreviewApi() {
       const user = users.find((item) => item.id === userId);
       if (!user) return jsonResponse({ error: "user not found" }, 404);
       user.groups = JSON.parse(String(init?.body ?? "{}")).groups ?? [];
-      for (const group of groups) group.member_count = users.filter((item) => item.groups.includes(group.name)).length;
+      for (const group of previewGroups) group.member_count = users.filter((item) => item.groups.includes(group.name)).length;
       return jsonResponse({});
     }
     if (url.pathname.startsWith("/api/admin/groups/") && url.pathname.endsWith("/members") && method === "PUT") {
@@ -267,13 +268,22 @@ function installPreviewApi() {
     if (url.pathname === "/api/admin/invitations" && method === "GET") return jsonResponse(previewInvitations);
     if (url.pathname === "/api/admin/invitations" && method === "POST") {
       const payload = JSON.parse(String(init?.body ?? "{}"));
-      const createdInvitation = { id: "inv_new_sample", label: payload.label, email: payload.email, enrollment_url: "https://id.example.com/enroll/sample-invite-token", expires_at: 1_793_109_600 };
-      previewInvitations.push({ ...createdInvitation, max_uses: payload.max_uses, use_count: 0, created_at: 1_790_517_600, revoked: false });
-      return jsonResponse(createdInvitation);
+      const created_at = Math.floor(Date.now() / 1000);
+      const expires_at = created_at + payload.expires_in * EXPIRY_UNIT_SECONDS[payload.expires_unit as keyof typeof EXPIRY_UNIT_SECONDS];
+      const id = `inv_${crypto.randomUUID()}`;
+      previewInvitations.unshift({
+        id, label: payload.label, email: payload.email, groups: payload.groups, max_uses: payload.max_uses,
+        use_count: 0, pending_count: 0, created_at, expires_at, revoked: false,
+      });
+      return jsonResponse({ id, enrollment_url: `https://id.example.com/?enroll=${id}`, expires_at });
+    }
+    if (url.pathname.startsWith("/api/admin/invitations/") && method === "DELETE") {
+      previewInvitations = previewInvitations.filter(invitation => invitation.id !== url.pathname.split("/").at(-1));
+      return jsonResponse({});
     }
     if (url.pathname.startsWith("/api/admin/invitations/") && method === "POST") {
       const invitationId = decodeURIComponent(url.pathname.split("/").at(-2) ?? "");
-      previewInvitations = previewInvitations.map((invitation) => invitation.id === invitationId ? { ...invitation, revoked: true } : invitation);
+      previewInvitations = previewInvitations.map((invitation) => invitation.id === invitationId ? { ...invitation, revoked: true, pending_count: 0 } : invitation);
       return jsonResponse({});
     }
     if (url.pathname === "/api/invitations/validate" && method === "POST") {

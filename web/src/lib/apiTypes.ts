@@ -29,7 +29,21 @@ export type AdminUser = { id: string; username: string; display_name: string; em
 
 export type UserClaim = { claim_name: string; claim_value: unknown; required_scope: string | null; included_groups: string[] };
 
-export type Invitation = { id: string; label: string; email: string | null; max_uses: number; use_count: number; created_at: number; expires_at: number; revoked: boolean };
+export type Invitation = {
+  id: string;
+  label: string;
+  email: string | null;
+  groups?: string[];
+  max_uses: number;
+  use_count: number;
+  pending_count?: number;
+  created_at: number;
+  expires_at: number;
+  revoked: boolean;
+};
+
+export type InvitationValidation = { valid: boolean; in_progress: boolean; resumable: boolean };
+export type Enrollment = InvitationValidation & { token: string };
 
 export type CreatedInvitation = { id: string; label: string; email: string | null; enrollment_url: string; expires_at: number };
 

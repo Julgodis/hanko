@@ -1,17 +1,18 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { PrivateValue } from "../components/PrivacyMode";
+import { UserMemberships } from "./UserMemberships";
 import { OPTIONAL_SCOPES as AVAILABLE_SCOPES } from "../lib/scopes";
 import { api, json, errorMessage } from "../lib/utils";
 import type { AdminUser, Group, UserClaim } from "../lib/apiTypes";
 type UserClaimDraft = { claim_name: string; claim_value: string; required_scope: string; included_groups: string[] };
 
-export function UserEditor({ editingUser, closeUserEditor, onDeleted }: {
+export function UserEditor({ editingUser, groups: userGroups, closeUserEditor, onDeleted, onGroupsSaved, onReloadGroups }: {
   editingUser: AdminUser; closeUserEditor: () => void; onDeleted: (id: string) => void;
+  groups: Group[]; onGroupsSaved?: (names: string[]) => void; onReloadGroups: () => Promise<void>;
 }) {
   const [deletingUserId, setDeletingUserId] = useState("");
   const [userClaimDrafts, setUserClaimDrafts] = useState<UserClaimDraft[]>([]);
-  const [userGroups, setUserGroups] = useState<Group[]>([]);
   const [userClaimsLoading, setUserClaimsLoading] = useState(true);
   const [userClaimsReady, setUserClaimsReady] = useState(false);
   const [userClaimsBusy, setUserClaimsBusy] = useState(false);
@@ -20,12 +21,8 @@ export function UserEditor({ editingUser, closeUserEditor, onDeleted }: {
   useEffect(() => {
     const user = editingUser;
     let active = true;
-    void Promise.all([
-      api<UserClaim[]>(`/api/admin/users/${encodeURIComponent(user.id)}/claims`),
-      api<Group[]>("/api/admin/groups"),
-    ]).then(([claims, groups]) => {
+    void api<UserClaim[]>(`/api/admin/users/${encodeURIComponent(user.id)}/claims`).then(claims => {
       if (!active) return;
-      setUserGroups(groups);
       setUserClaimDrafts(claims.map((claim) => ({
         claim_name: claim.claim_name,
         claim_value: JSON.stringify(claim.claim_value) ?? "null",
@@ -110,11 +107,13 @@ export function UserEditor({ editingUser, closeUserEditor, onDeleted }: {
               <div><dt>Email</dt><dd>{editingUser.email ? <PrivateValue>{editingUser.email}</PrivateValue> : <span className="table-muted">No email</span>}</dd></div>
               <div><dt>Status</dt><dd>{editingUser.disabled ? "Disabled" : editingUser.is_admin ? "Administrator" : "Active"}</dd></div>
               <div><dt>Invite label</dt><dd>{editingUser.invitation_label ? <PrivateValue>{editingUser.invitation_label}</PrivateValue> : <span className="table-muted">—</span>}</dd></div>
-              <div><dt>Groups</dt><dd>{editingUser.groups.length ? <PrivateValue>{editingUser.groups.join(", ")}</PrivateValue> : <span className="table-muted">—</span>}</dd></div>
+              {!onGroupsSaved && <div><dt>Groups</dt><dd>{editingUser.groups.length ? <PrivateValue>{editingUser.groups.join(", ")}</PrivateValue> : <span className="table-muted">—</span>}</dd></div>}
               <div><dt>Created</dt><dd><PrivateValue>{new Date(editingUser.created_at * 1000).toLocaleDateString()}</PrivateValue></dd></div>
             </dl>
+            {onGroupsSaved && <UserMemberships user={editingUser} groups={userGroups} disabled={userClaimsBusy || Boolean(deletingUserId)}
+              onSaved={onGroupsSaved} onReload={onReloadGroups} />}
             <form className="client-form user-editor-form" onSubmit={saveUserClaims}>
-              <fieldset className="admin-options admin-claims" disabled={Boolean(deletingUserId)}>
+              <fieldset className="admin-options admin-claims" disabled={userClaimsBusy || Boolean(deletingUserId)}>
                 <legend>Custom claims <em>Optional</em></legend>
                 <p className="admin-hint">Add JSON claims to this user’s ID and access tokens. A user claim takes precedence over a group claim with the same name; a client-specific claim mapping takes precedence over both.</p>
                 {userClaimsLoading ? <p className="admin-hint">Loading custom claims…</p> : userClaimDrafts.map((claim, index) => <div className="claim-editor user-claim-editor" key={index}>
@@ -124,8 +123,8 @@ export function UserEditor({ editingUser, closeUserEditor, onDeleted }: {
                   <button className="claim-remove" type="button" aria-label="Remove user claim" onClick={() => setUserClaimDrafts((current) => current.filter((_, claimIndex) => claimIndex !== index))}><Trash2 aria-hidden="true" /></button>
                   <fieldset className="user-claim-groups">
                     <legend>Include only for groups <em>Optional</em></legend>
-                    {userGroups.length === 0 ? <p className="admin-hint">No groups exist. This claim applies to all users.</p> : <>
-                      <p className="admin-hint">Select groups to restrict this claim. Leave all unchecked to include it for every user.</p>
+                    {userGroups.length === 0 ? <p className="admin-hint">No groups exist. This claim has no membership requirement.</p> : <>
+                      <p className="admin-hint">This user must belong to at least one selected group. Leave all unchecked to include the claim regardless of membership.</p>
                       <div className="admin-choice-grid">{userGroups.map((group) => <label className="admin-check admin-check-compact" key={group.id}>
                         <input type="checkbox" aria-label={`${group.display_name} ${group.name}`} checked={claim.included_groups.includes(group.id)} onChange={() => toggleUserClaimGroup(index, group.id)} />
                         <span><strong><PrivateValue>{group.display_name}</PrivateValue></strong><small><PrivateValue>{group.name}</PrivateValue></small></span>

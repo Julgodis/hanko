@@ -61,11 +61,13 @@ export function PrivateValue({ children, className = "" }: { children: ReactNode
     role="button"
     tabIndex={0}
     data-private-hidden={isHidden || undefined}
-    aria-label={isHidden ? "Reveal hidden information" : undefined}
     aria-pressed={!isHidden}
     onClick={toggleValue}
     onKeyDown={(event) => {
       if (event.key === "Enter" || event.key === " ") toggleValue(event);
     }}
-  >{children}</span>;
+  >
+    {isHidden && <span className="sr-only">Reveal hidden information</span>}
+    <span className="private-value-content" aria-hidden={isHidden || undefined}>{children}</span>
+  </span>;
 }

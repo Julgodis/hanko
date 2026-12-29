@@ -1,6 +1,6 @@
-import type { RegistrationStart } from "./lib/apiTypes";
+import type { Enrollment, InvitationValidation, RegistrationStart } from "./lib/apiTypes";
 import { ArrowLeft, ArrowRight, Check } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { startRegistration } from "@simplewebauthn/browser";
 import { HankoSeal, type HankoState } from "./components/HankoSeal";
 import { SealCustomizer } from "./components/SealCustomizer";
@@ -12,7 +12,7 @@ import { buildProfilePayload, createProfileDraft, missingProfileClaims, type Ini
 type Step = "bootstrap" | "profile" | "hanko" | "passkey";
 type Props = {
   hasSetupSession: boolean;
-  invitationToken?: string | null;
+  invitation: Enrollment | null;
   loginAttemptDuringSetup?: boolean;
   initialColor?: string;
   initialSeed?: string;
@@ -22,7 +22,6 @@ type Props = {
   onComplete: () => Promise<void>;
 };
 type Phase = "idle" | "preparing" | "authenticating" | "success" | "error";
-type InvitationStatus = "none" | "checking" | "valid" | "in_progress" | "invalid" | "error";
 type PasskeyDiagnosticReport = {
   occurred_at: string;
   operation: string;
@@ -98,10 +97,10 @@ const INK_WASH = <svg className="ink-wash" viewBox="0 0 1440 190" preserveAspect
   <path d="M0 153 C74 143 112 127 167 138 C218 148 242 164 307 150 C361 139 394 121 451 140 C510 160 535 167 594 145 C646 125 683 91 733 111 C784 132 819 151 876 144 C933 137 967 111 1025 128 C1083 145 1127 168 1181 154 C1246 136 1284 121 1338 140 C1382 156 1406 164 1440 151 L1440 190 L0 190 Z" />
 </svg>;
 
-export default function FirstRun({ hasSetupSession, invitationToken, loginAttemptDuringSetup = false, initialColor, initialSeed, initialProfile, requiredUserClaims, onRegistrationComplete, onComplete }: Props) {
+export default function FirstRun({ hasSetupSession, invitation, loginAttemptDuringSetup = false, initialColor, initialSeed, initialProfile, requiredUserClaims, onRegistrationComplete, onComplete }: Props) {
+  const invitationToken = invitation?.token;
   const isAdminSetup = !hasSetupSession && !invitationToken;
   const [setupSession, setSetupSession] = useState(hasSetupSession);
-  const [pendingInvitation, setPendingInvitation] = useState(invitationToken ?? null);
   const [step, setStep] = useState<Step>(hasSetupSession || invitationToken ? "profile" : "bootstrap");
   const [profileDraft, setProfileDraft] = useState(() => createProfileDraft(initialProfile));
   const [bootstrapToken, setBootstrapToken] = useState("");
@@ -119,31 +118,9 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
   const [error, setError] = useState("");
   const [diagnosticReport, setDiagnosticReport] = useState<PasskeyDiagnosticReport | null>(null);
   const [diagnosticCopyMessage, setDiagnosticCopyMessage] = useState("");
-  const [invitationStatus, setInvitationStatus] = useState<InvitationStatus>(invitationToken ? "checking" : "none");
-  const [invitationCheckAttempt, setInvitationCheckAttempt] = useState(0);
-
-  useEffect(() => {
-    if (!invitationToken || registrationComplete) return;
-    let active = true;
-    setInvitationStatus("checking");
-    api<{ valid: boolean; in_progress: boolean }>("/api/invitations/validate", {
-      method: "POST",
-      body: json({ token: invitationToken }),
-    }).then(({ valid, in_progress }) => {
-      if (active) {
-        if (!valid && !in_progress) {
-          logUiIssue("validate invitation", new Error("Invitation is invalid or unavailable"));
-        }
-        setInvitationStatus(valid ? "valid" : in_progress ? "in_progress" : "invalid");
-      }
-    }).catch((cause) => {
-      if (active) {
-        logUiIssue("validate invitation", cause);
-        setInvitationStatus("error");
-      }
-    });
-    return () => { active = false; };
-  }, [invitationToken, invitationCheckAttempt, registrationComplete]);
+  const [invitationInvalid, setInvitationInvalid] = useState(
+    Boolean(invitation && !invitation.valid && !invitation.in_progress && !hasSetupSession),
+  );
 
   const steps: { id: Step; label: string }[] = isAdminSetup
     ? [{ id: "bootstrap", label: "Bootstrap code" }, { id: "profile", label: "OIDC information" }, { id: "hanko", label: "Hanko" }, { id: "passkey", label: "Passkey" }]
@@ -179,6 +156,7 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
 
   function continueProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (invitation && !setupSession && !invitation.valid) return;
     const missing = missingProfileClaims(profileDraft, requiredUserClaims);
     if (missing.length) {
       setError(`Complete the required fields: ${missing.join(", ")}.`);
@@ -235,30 +213,21 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
     let browserCredentialResult: PasskeyDiagnosticReport["browser_credential_result"] = undefined;
     try {
       let ready = setupSession;
-      if (!ready && pendingInvitation) {
+      if (!ready && invitationToken) {
         diagnosticStage = "consume_invitation";
         try {
           await api("/api/invitations/consume", {
             method: "POST",
-            body: json({ token: pendingInvitation }),
+            body: json({ token: invitationToken }),
           });
         } catch (consumeError) {
           if (consumeError instanceof ApiError && consumeError.status === 401) {
-            try {
-              await api("/api/invitations/validate", {
-                method: "POST",
-                body: json({ token: pendingInvitation }),
-              });
-            } catch {
-              // The consume response already identifies this invitation as unavailable.
-            }
-            setInvitationStatus("invalid");
+            setInvitationInvalid(true);
             throw new Error(INVALID_INVITATION_MESSAGE);
           }
           throw consumeError;
         }
         inviteReserved = true;
-        setPendingInvitation(null);
         ready = true;
         setSetupSession(true);
       }
@@ -352,12 +321,12 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
         );
         if (invitationToken && inviteReserved && invitationMayHaveExpired) {
           try {
-            const invitation = await api<{ valid: boolean; in_progress: boolean }>("/api/invitations/validate", {
+            const checked = await api<InvitationValidation>("/api/invitations/validate", {
               method: "POST",
               body: json({ token: invitationToken }),
             });
-            if (!invitation.valid && !invitation.in_progress) {
-              setInvitationStatus("invalid");
+            if (!checked.valid && !checked.in_progress && !checked.resumable) {
+              setInvitationInvalid(true);
               setStep("profile");
               setError("");
               setPhase("idle");
@@ -397,7 +366,7 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
 
   const sealState: HankoState = phase === "success" ? "stamping" : phase;
 
-  if (invitationToken && invitationStatus === "invalid" && !registrationComplete) {
+  if (invitationInvalid && !registrationComplete) {
     return <main className="auth-scene setup-scene phase-error">
       <div className="paper-grain" aria-hidden="true" />
       {INK_WASH}
@@ -448,14 +417,12 @@ export default function FirstRun({ hasSetupSession, invitationToken, loginAttemp
       </form>}
 
       {interactive && step === "profile" && <form className="setup-form" onSubmit={continueProfile}>
-        {invitationToken && invitationStatus === "checking" && <p className="setup-status" role="status">Checking whether this invite can still be used…</p>}
-        {invitationToken && invitationStatus === "valid" && <p className="setup-status" role="status">This invite is valid and ready to use.</p>}
-        {invitationToken && invitationStatus === "in_progress" && <p className="admin-message" role="status">This invite is reserved while someone finishes setting up an account. It only counts if setup completes; if setup is abandoned, it becomes available again when their setup session expires, as long as the invite hasn’t expired.</p>}
-        {invitationToken && invitationStatus === "invalid" && <p className="admin-message admin-message-error" role="alert">{INVALID_INVITATION_MESSAGE}</p>}
-        {invitationToken && invitationStatus === "error" && <div className="setup-invitation-check-error"><p className="admin-message admin-message-error" role="alert">We couldn’t check this invite right now. Try again when you’re back online.</p><button className="setup-back" type="button" onClick={() => setInvitationCheckAttempt((attempt) => attempt + 1)}>Check invite again</button></div>}
+        {invitation && setupSession && <p className="setup-status" role="status">Your invite is reserved. Finish setting up your account on this device.</p>}
+        {invitation?.valid && !setupSession && <p className="setup-status" role="status">This invite is valid and ready to use.</p>}
+        {invitation?.in_progress && !setupSession && <p className="admin-message" role="status">This invite is reserved while someone finishes setting up an account. If they don’t finish, the invite becomes available again when their setup session expires, as long as the invite is still valid.</p>}
         <ProfileFields value={profileDraft} onChange={setProfileDraft} requiredUserClaims={requiredUserClaims} />
         {error && <p className="admin-message admin-message-error" role="alert">{error}</p>}
-        <StepActions onBack={isAdminSetup && !setupSession ? () => { setError(""); setStep("bootstrap"); } : undefined} busy={false} disabled={Boolean(invitationToken && !setupSession && invitationStatus !== "valid")} label="Continue" />
+        <StepActions onBack={isAdminSetup && !setupSession ? () => { setError(""); setStep("bootstrap"); } : undefined} busy={false} disabled={Boolean(invitation && !setupSession && !invitation.valid)} label="Continue" />
       </form>}
 
       {interactive && step === "hanko" && <form className="setup-form" onSubmit={continueHanko}>

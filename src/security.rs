@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
     sync::{Arc, Mutex},
 };
 
@@ -12,6 +11,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{config::Config, db::Database};
 
@@ -19,12 +19,9 @@ pub const SESSION_COOKIE: &str = "hanko_session";
 pub const CSRF_COOKIE: &str = "hanko_csrf";
 pub const PREAUTH_COOKIE: &str = "hanko_preauth";
 pub const SESSION_SECONDS: i64 = 12 * 60 * 60;
-const ANONYMOUS_STATE_CREATION_SLOTS: usize = 128;
+static ANONYMOUS_STATE_CREATION_SLOTS: Semaphore = Semaphore::const_new(128);
 const ANONYMOUS_RATE_WINDOW_SECONDS: i64 = 60;
 const MAX_ACTIVE_SOURCE_BUCKETS: i64 = 4096;
-static ACTIVE_ANONYMOUS_STATE_CREATIONS: AtomicUsize = AtomicUsize::new(0);
-
-pub struct AnonymousStateSlot;
 
 #[derive(Clone, Default)]
 pub struct AnonymousRequestLimiter {
@@ -101,19 +98,8 @@ impl AnonymousRequestLimiter {
     }
 }
 
-impl Drop for AnonymousStateSlot {
-    fn drop(&mut self) {
-        ACTIVE_ANONYMOUS_STATE_CREATIONS.fetch_sub(1, Ordering::Release);
-    }
-}
-
-pub fn try_anonymous_state_slot() -> Option<AnonymousStateSlot> {
-    ACTIVE_ANONYMOUS_STATE_CREATIONS
-        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |current| {
-            (current < ANONYMOUS_STATE_CREATION_SLOTS).then_some(current + 1)
-        })
-        .ok()
-        .map(|_| AnonymousStateSlot)
+pub fn try_anonymous_state_slot() -> Option<SemaphorePermit<'static>> {
+    ANONYMOUS_STATE_CREATION_SLOTS.try_acquire().ok()
 }
 
 pub fn source_ip(peer: Option<SocketAddr>, headers: &HeaderMap, config: &Config) -> IpAddr {
@@ -259,17 +245,21 @@ pub fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json::Value {
+pub(crate) const PROFILE_ATTRIBUTES: [&str; 7] = [
+    "profile",
+    "given_name",
+    "family_name",
+    "nickname",
+    "website",
+    "locale",
+    "zoneinfo",
+];
+
+pub(crate) fn profile_attributes(
+    attributes: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut claims = serde_json::Map::new();
-    for claim in [
-        "profile",
-        "given_name",
-        "family_name",
-        "nickname",
-        "website",
-        "locale",
-        "zoneinfo",
-    ] {
+    for claim in PROFILE_ATTRIBUTES {
         if let Some(value) = attributes
             .get(claim)
             .and_then(serde_json::Value::as_str)
@@ -281,6 +271,11 @@ pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json:
             );
         }
     }
+    claims
+}
+
+pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json::Value {
+    let mut claims = profile_attributes(attributes);
     if let Some(app_roles) = attributes
         .get("app_roles")
         .and_then(serde_json::Value::as_object)
