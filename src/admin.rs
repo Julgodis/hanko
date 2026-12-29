@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     http::AppState,
+    oidc::valid_custom_claim_name,
     security::{
         BrowserSession, SESSION_SECONDS, create_session, csrf_header_matches, digest, load_session,
         origin_is_valid, random_secret, set_session_cookies, source_ip, try_anonymous_state_slot,
@@ -1298,7 +1299,7 @@ async fn create_client(
     }
     let mut seen_claims = std::collections::HashSet::new();
     for claim in input.claims {
-        if !valid_claim_name(&claim.claim_name)
+        if !valid_custom_claim_name(&claim.claim_name)
             || !seen_claims.insert(claim.claim_name.clone())
             || !valid_json_pointer(&claim.user_attribute_path)
         {
@@ -1375,7 +1376,7 @@ async fn update_client(
     scopes.dedup();
     let mut seen_claims = std::collections::HashSet::new();
     for claim in &input.claims {
-        if !valid_claim_name(&claim.claim_name)
+        if !valid_custom_claim_name(&claim.claim_name)
             || !seen_claims.insert(claim.claim_name.clone())
             || !valid_json_pointer(&claim.user_attribute_path)
         {
@@ -1862,54 +1863,13 @@ fn valid_registered_uri(value: &str) -> bool {
     }
 }
 
-fn valid_claim_name(value: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "iss",
-        "sub",
-        "aud",
-        "exp",
-        "nbf",
-        "iat",
-        "jti",
-        "auth_time",
-        "nonce",
-        "azp",
-        "at_hash",
-        "client_id",
-        "token_use",
-        "scope",
-        "name",
-        "preferred_username",
-        "profile",
-        "given_name",
-        "family_name",
-        "nickname",
-        "website",
-        "locale",
-        "zoneinfo",
-        "email",
-        "email_verified",
-        "picture",
-        "address",
-        "phone_number",
-        "phone_number_verified",
-        "groups",
-    ];
-    !value.is_empty()
-        && value.len() <= 100
-        && !RESERVED.contains(&value)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
 fn validate_group_claims(claims: &[GroupClaimInput]) -> Result<(), AdminError> {
     if claims.len() > 100 {
         return Err(AdminError::bad_request("too many group claims"));
     }
     let mut seen_claims = std::collections::HashSet::new();
     for claim in claims {
-        if !valid_claim_name(&claim.claim_name) || !seen_claims.insert(&claim.claim_name) {
+        if !valid_custom_claim_name(&claim.claim_name) || !seen_claims.insert(&claim.claim_name) {
             return Err(AdminError::bad_request(
                 "invalid or duplicate group claim name",
             ));
@@ -1932,7 +1892,7 @@ fn validate_user_claims(claims: &[UserClaimInput]) -> Result<(), AdminError> {
     let mut seen_claims = std::collections::HashSet::new();
     for claim in claims {
         let name = claim.claim_name.trim();
-        if !valid_claim_name(name) || !seen_claims.insert(name) {
+        if !valid_custom_claim_name(name) || !seen_claims.insert(name) {
             return Err(AdminError::bad_request(
                 "invalid or duplicate user claim name",
             ));
@@ -1997,9 +1957,9 @@ mod tests {
 
     #[test]
     fn custom_claim_mappings_reject_reserved_claims_and_bad_pointers() {
-        assert!(valid_claim_name("department"));
-        assert!(!valid_claim_name("sub"));
-        assert!(!valid_claim_name("groups"));
+        assert!(valid_custom_claim_name("department"));
+        assert!(!valid_custom_claim_name("sub"));
+        assert!(!valid_custom_claim_name("groups"));
         assert!(valid_json_pointer("/organization/name"));
         assert!(valid_json_pointer("/a~0b"));
         assert!(!valid_json_pointer("not/a/pointer"));

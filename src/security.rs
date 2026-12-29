@@ -245,17 +245,21 @@ pub fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json::Value {
+pub(crate) const PROFILE_ATTRIBUTES: [&str; 7] = [
+    "profile",
+    "given_name",
+    "family_name",
+    "nickname",
+    "website",
+    "locale",
+    "zoneinfo",
+];
+
+pub(crate) fn profile_attributes(
+    attributes: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut claims = serde_json::Map::new();
-    for claim in [
-        "profile",
-        "given_name",
-        "family_name",
-        "nickname",
-        "website",
-        "locale",
-        "zoneinfo",
-    ] {
+    for claim in PROFILE_ATTRIBUTES {
         if let Some(value) = attributes
             .get(claim)
             .and_then(serde_json::Value::as_str)
@@ -267,6 +271,11 @@ pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json:
             );
         }
     }
+    claims
+}
+
+pub(crate) fn oidc_profile_claims(attributes: &serde_json::Value) -> serde_json::Value {
+    let mut claims = profile_attributes(attributes);
     if let Some(app_roles) = attributes
         .get("app_roles")
         .and_then(serde_json::Value::as_object)
