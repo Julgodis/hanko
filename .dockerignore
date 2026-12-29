@@ -2,6 +2,10 @@
 .github
 .env
 .env.*
+.npmrc
+web/.npmrc
+web/.env*
+!web/.env.production
 target
 web/node_modules
 web/dist

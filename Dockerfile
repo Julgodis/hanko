@@ -4,7 +4,7 @@
 FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY web/ ./
 COPY shared /app/shared
 ARG VITE_BASE_PATH=/

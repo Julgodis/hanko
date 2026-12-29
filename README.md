@@ -30,7 +30,7 @@ openssl rand -hex 32    # BOOTSTRAP_TOKEN
 Set those generated values in `.env`. Set `PUBLIC_ORIGIN` to the public URL, including any path prefix. Set `VITE_BASE_PATH` in `web/.env.production` to the same prefix with a trailing slash (`/` for a root deployment). Build the UI and start the server:
 
 ```sh
-cd web && npm ci && npm run build && cd ..
+cd web && npm ci --ignore-scripts && npm run build && cd ..
 cargo run --locked
 ```
 
@@ -66,6 +66,19 @@ For any non-discoverable passkey, including one registered by an older Hanko ver
 
 There are currently no independent recovery codes or administrator reset flow. Keep at least two independently stored passkeys and a tested backup of the database and master key. If every passkey becomes unusable and no session remains, restoring a backup alone will not make those passkeys usable.
 
+## Checking dependencies
+
+The builds use the committed lockfiles and skip npm install scripts. To review available updates and security advisories, run these checks from the repository root with [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit) installed.
+
+```sh
+cargo update --dry-run
+cargo audit
+(cd web && npm ci --ignore-scripts && npm audit && npm audit signatures)
+(cd web && npm outdated)
+```
+
+Cargo can include optional packages in the lockfile. Use `cargo tree --locked --target all -i PACKAGE` to see which enabled dependencies pull in a flagged package.
+
 ## Build and publish
 
 Before every push or pull request update, run the CI checks locally:
@@ -74,7 +87,7 @@ Before every push or pull request update, run the CI checks locally:
 cargo fmt --all --check
 cargo check --locked
 cargo test --locked
-(cd web && npm ci && npm test && npm run typecheck && npm run build)
+(cd web && npm ci --ignore-scripts && npm test && npm run typecheck && npm run build)
 ```
 
 Browser regressions run with `cd web && npx playwright install chromium && npm run test:browser`. The suite starts an isolated in-memory Rust server and Vite on ports 38127 and 5179. It covers editor cancellation, invitation reloads, setup, concurrent sign-in tabs, and cross-origin discovery, PKCE token exchange, and userinfo using a virtual passkey. CI runs these browser checks, Rust regressions on stable and the minimum supported version, and the release web artifact upload/download for non-draft pull requests and releases.
@@ -82,7 +95,7 @@ Browser regressions run with `cd web && npx playwright install chromium && npm r
 For a local release build, build the UI first, then the server:
 
 ```sh
-cd web && npm ci && npm run build && cd ..
+cd web && npm ci --ignore-scripts && npm run build && cd ..
 cargo build --release --locked
 ```
 
