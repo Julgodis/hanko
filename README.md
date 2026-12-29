@@ -50,6 +50,14 @@ Open `PUBLIC_ORIGIN` and use the bootstrap token to create the first administrat
 
 Public clients must use PKCE S256. Authorization requests require `openid`, a nonempty `state`, and user review before redirect. Refresh tokens expire after 30 days of inactivity. See [docs/architecture.md](docs/architecture.md) for design details.
 
+## Managing access
+
+The **Clients**, **Users**, **Groups**, and **Invite links** lists show up to 24 rows per page. Search and filters apply across all pages. You can combine terms from different fields, such as part of an email and a group name. Searches stay in the current dashboard and clear on reload.
+
+- Use **Users → Edit user → Manage groups** to review one account’s memberships. Use **Groups → Edit** to change several members at once. **Pending changes** shows additions and removals before you save. If someone else changes the same memberships, reload the list in the editor and review your remaining choices.
+- Under **Users → Invite links**, **In progress** means people setting up accounts have reserved all remaining uses. **Refresh** updates the counts. **Revoke** stops new and unfinished signups and keeps the entry. **Remove** also deletes the entry and its history. Both actions leave completed accounts intact.
+- Copy a new invite link or client secret while it is displayed. Hanko cannot show it again after you leave the screen.
+
 ## Passkey sign-in and access recovery
 
 Hanko prefers discoverable passkeys. If an account has an assigned username or email, registration can also save a non-discoverable passkey; at sign-in, choose **Passkey not listed? Use account name** and enter that username or email. If an account has neither, Hanko requires a discoverable passkey and rejects an explicit `credProps.rk=false` result. The browser may omit `credProps.rk`; because that signal is optional, its absence alone does not stop registration.

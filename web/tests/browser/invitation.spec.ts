@@ -32,6 +32,9 @@ test.describe("recipient message", () => {
       await page.getByLabel("Admin-only user label").fill(label);
       await page.getByLabel("Email recipient").fill(email);
       await page.getByRole("button", { name: "Create invite link" }).click();
+      await page.getByRole("button", { name: "Copy Invite link" }).click();
+      await expect(page.getByText("Invite link copied.")).toBeAttached();
+      expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(enrollmentUrl);
       await page.getByText("Preview invitation message", { exact: true }).click();
 
       const preview = await page.locator(".invitation-message").innerText();

@@ -73,6 +73,12 @@ JSON columns are validated at API boundaries. Migrations add constraints/indexes
 4. The account registers a passkey through the WebAuthn registration ceremony. Only after verification does the server promote the session to a normal administrator session.
 5. An administrator creates an invite link with an internal label, expiry, user limit, optional email recipient, and optional groups. On acceptance, the server reserves a use and creates a pending account with private fallback identifiers and the admin-only label. It increments the completed use count only in the transaction that saves the new passkey. A failed passkey attempt can be retried in the same setup session; abandoned reservations expire with that session. WebAuthn ceremony state remains on the server throughout both flows.
 
+### Administrator directories
+
+The account and group directories list completed accounts. Group counts exclude pending invitees, and replacing a group's roster preserves their reserved assignments. `GET /api/admin/invitations` returns the assigned group names in `groups` and the number of unexpired reservations on each usable link in `pending_count`. The enrollment URL is available only in the creation response.
+
+The dashboard submits the original membership set alongside the desired one. `PUT /api/admin/users/{id}/groups` accepts `groups` and optional `expected_groups` as group names. `PUT /api/admin/groups/{id}/members` accepts `users` and optional `expected_users` as account IDs. A write transaction compares the supplied original set with the current one and returns HTTP 409 on a mismatch. The editor can then reload and reapply the administrator’s individual choices for review. Existing callers that omit the original set retain replacement semantics.
+
 ### OIDC Authorization Code + PKCE
 
 1. `GET /authorize` validates every protocol and client policy parameter before any redirect. Store the request, including whether `prompt=consent` requires a fresh approval, and redirect to the local sign-in UI with an opaque request ID; bind that request to a pre-auth browser cookie.
