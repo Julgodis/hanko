@@ -16,7 +16,7 @@ Hanko is a self-hosted identity provider written in Rust, with a React admin and
 ## Requirements
 
 - Rust 1.94+
-- Node.js 22 and npm
+- Node.js 22.22.0 or later and npm
 - HTTPS for deployment; HTTP is allowed on localhost
 
 ## Configure and run

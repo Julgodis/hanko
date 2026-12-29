@@ -9,7 +9,7 @@ import { UserEditor } from "./admin/UserEditor";
 import { Credential } from "./admin/Credential";
 import type { Session, Client, Group, AdminUser, Invitation, SigningKey, AccountPasskey, ConsentGrant, CreatedClient, RegistrationStart, AuthenticationStart, CredentialChangeApproval } from "./lib/apiTypes";
 import { Check, Fingerprint, KeyRound, LogOut, Plus, Shield, ShieldCheck, Users, UserRound, Stamp, Trash2 } from "lucide-react";
-import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { NavLink, useLocation, useNavigate } from "react-router";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { HankoSeal } from "./components/HankoSeal";
