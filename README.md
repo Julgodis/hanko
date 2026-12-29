@@ -15,7 +15,7 @@ Hanko is a self-hosted identity provider written in Rust, with a React admin and
 
 ## Requirements
 
-- Rust 1.88+
+- Rust 1.94+
 - Node.js 22 and npm
 - HTTPS for deployment; HTTP is allowed on localhost
 
@@ -31,7 +31,7 @@ Set those generated values in `.env`. Set `PUBLIC_ORIGIN` to the public URL, inc
 
 ```sh
 cd web && npm ci && npm run build && cd ..
-cargo run
+cargo run --locked
 ```
 
 Keep `IDENTITY_MASTER_KEY` stable and back it up with the SQLite database; it encrypts private signing keys. Keep the WebAuthn RP ID (defaults to the origin hostname) stable after passkeys are registered. If using a reverse proxy, set `TRUSTED_PROXY_ADDRESSES` to its exact peer IPs and prevent direct public access to the server.

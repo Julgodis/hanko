@@ -1464,15 +1464,14 @@ async fn update_client(
         .await
         .map_err(|_| AdminError::internal())?;
 
-    for table in [
-        "client_redirect_uris",
-        "client_post_logout_uris",
-        "client_scopes",
-        "client_allowed_groups",
-        "client_claim_mappings",
+    for query in [
+        "DELETE FROM client_redirect_uris WHERE client_id = ?",
+        "DELETE FROM client_post_logout_uris WHERE client_id = ?",
+        "DELETE FROM client_scopes WHERE client_id = ?",
+        "DELETE FROM client_allowed_groups WHERE client_id = ?",
+        "DELETE FROM client_claim_mappings WHERE client_id = ?",
     ] {
-        let query = format!("DELETE FROM {table} WHERE client_id = ?");
-        sqlx::query(&query)
+        sqlx::query(query)
             .bind(&client_id)
             .execute(&mut *transaction)
             .await

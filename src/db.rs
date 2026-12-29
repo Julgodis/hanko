@@ -169,12 +169,12 @@ mod tests {
         .unwrap();
         assert_eq!(freshness_columns, 2);
 
-        let foreign_keys: Vec<(i64, i64, String, String, String, String, String, String)> =
-            sqlx::query_as("PRAGMA foreign_key_list(user_groups)")
-                .fetch_all(&database.pool)
+        let foreign_keys: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_foreign_key_list('user_groups')")
+                .fetch_one(&database.pool)
                 .await
                 .unwrap();
-        assert_eq!(foreign_keys.len(), 2);
+        assert_eq!(foreign_keys, 2);
 
         let hanko_style_columns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name IN ('hanko_color', 'hanko_seed', 'expose_preferred_username', 'expose_name')",
@@ -209,9 +209,10 @@ mod tests {
         assert_eq!(client_auth_policy_columns, 2);
 
         for table in ["authorization_requests", "authorization_codes"] {
-            let challenge_required: i64 = sqlx::query_scalar(&format!(
-                "SELECT \"notnull\" FROM pragma_table_info('{table}') WHERE name = 'code_challenge'"
-            ))
+            let challenge_required: i64 = sqlx::query_scalar(
+                "SELECT \"notnull\" FROM pragma_table_info(?) WHERE name = 'code_challenge'",
+            )
+            .bind(table)
             .fetch_one(&database.pool)
             .await
             .unwrap();

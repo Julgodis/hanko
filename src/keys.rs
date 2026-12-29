@@ -149,11 +149,11 @@ impl SigningKeys {
     fn encrypt(&self, kid: &str, plaintext: &[u8]) -> Result<Vec<u8>, KeyError> {
         let cipher = XChaCha20Poly1305::new_from_slice(self.master_key.as_ref())
             .map_err(|_| KeyError::InvalidMasterKey)?;
-        let mut nonce = [0_u8; 24];
-        getrandom::fill(&mut nonce).map_err(|_| KeyError::Encryption)?;
+        let mut nonce = XNonce::default();
+        getrandom::fill(nonce.as_mut_slice()).map_err(|_| KeyError::Encryption)?;
         let encrypted = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &nonce,
                 Payload {
                     msg: plaintext,
                     aad: kid.as_bytes(),
@@ -164,16 +164,16 @@ impl SigningKeys {
     }
 
     fn decrypt(&self, kid: &str, encrypted: &[u8]) -> Result<Vec<u8>, KeyError> {
-        if encrypted.len() < 24 {
-            return Err(KeyError::InvalidStoredKey);
-        }
+        let (nonce, ciphertext) = encrypted
+            .split_first_chunk::<24>()
+            .ok_or(KeyError::InvalidStoredKey)?;
         let cipher = XChaCha20Poly1305::new_from_slice(self.master_key.as_ref())
             .map_err(|_| KeyError::InvalidMasterKey)?;
         cipher
             .decrypt(
-                XNonce::from_slice(&encrypted[..24]),
+                nonce.into(),
                 Payload {
-                    msg: &encrypted[24..],
+                    msg: ciphertext,
                     aad: kid.as_bytes(),
                 },
             )
@@ -294,5 +294,24 @@ mod tests {
         let store = store().await;
         let result = SigningKeys::initialize(store.database.clone(), [43_u8; 32]).await;
         assert!(matches!(result, Err(KeyError::Decryption)));
+    }
+
+    #[tokio::test]
+    async fn stored_signing_key_rejects_truncation_and_mismatched_key_id() {
+        let store = store().await;
+        let encrypted = store.encrypt("first", b"key material").unwrap();
+        assert_eq!(store.decrypt("first", &encrypted).unwrap(), b"key material");
+        assert!(matches!(
+            store.decrypt("first", &encrypted[..23]),
+            Err(KeyError::InvalidStoredKey)
+        ));
+        assert!(matches!(
+            store.decrypt("first", &encrypted[..24]),
+            Err(KeyError::Decryption)
+        ));
+        assert!(matches!(
+            store.decrypt("second", &encrypted),
+            Err(KeyError::Decryption)
+        ));
     }
 }
