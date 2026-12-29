@@ -373,25 +373,9 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
             tracing::info_span!("http_request", method = %request.method(), path = %request.uri().path())
         }))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        ))
         .with_state(state);
 
-    if base_path.is_empty() {
+    let app = if base_path.is_empty() {
         app
     } else {
         let slashless_path = base_path.clone();
@@ -415,7 +399,39 @@ pub fn router(state: AppState) -> Router {
             // the prefix.
             .nest(&base_path, app.clone())
             .fallback_service(app)
-    }
+    };
+
+    // Cover the prefix redirect and both proxy layouts. Keep explicit cache
+    // lifetimes on public resources such as generated profile pictures.
+    app.layer(SetResponseHeaderLayer::if_not_present(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(concat!(
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; ",
+            "form-action 'self'; script-src 'self'; style-src 'self'; ",
+            // The UI's paper texture is an embedded SVG.
+            "img-src 'self' data:; connect-src 'self'"
+        )),
+    ))
+    .layer(SetResponseHeaderLayer::if_not_present(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    ))
 }
 
 async fn health() -> impl IntoResponse {
@@ -1804,6 +1820,67 @@ mod tests {
         (app, database)
     }
 
+    fn assert_response_protections(response: &Response, cache_control: &str) {
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], cache_control);
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            headers["permissions-policy"],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        for directive in [
+            "default-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'self'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "img-src 'self' data:",
+            "connect-src 'self'",
+        ] {
+            assert!(
+                policy.split(';').any(|item| item.trim() == directive),
+                "{directive}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_headers_preserve_only_explicit_public_caching() {
+        let (app, database) = test_app_with_database(local_config()).await;
+        admin_cookies(&database).await;
+        for (path, status, cache) in [
+            ("/", StatusCode::OK, "no-store"),
+            ("/api/setup-status", StatusCode::OK, "no-store"),
+            (
+                "/api/users/admin/picture.svg",
+                StatusCode::OK,
+                "public, max-age=300",
+            ),
+            (
+                "/api/users/missing/picture.svg",
+                StatusCode::NOT_FOUND,
+                "no-store",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_response_protections(&response, cache);
+        }
+    }
+
     #[tokio::test]
     async fn cors_is_available_only_on_public_oidc_endpoints() {
         let app = test_app(local_config()).await;
@@ -2549,6 +2626,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), status, "{uri}");
+                assert_response_protections(&response, "no-store");
                 assert!(
                     response.headers()[header::CONTENT_TYPE]
                         .to_str()
@@ -2582,6 +2660,7 @@ mod tests {
             .unwrap();
         assert_eq!(slash.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(slash.headers()[header::LOCATION], "/hanko?request_id=abc");
+        assert_response_protections(&slash, "no-store");
 
         let page = app
             .clone()

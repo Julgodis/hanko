@@ -16,17 +16,68 @@ use db::Database;
 use http::AppState;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Restrict SQLite and its journal files before starting any worker threads.
+    // SAFETY: umask accepts permission bits and has no pointer arguments. Start
+    // with the most restrictive mask to preserve any stricter inherited bits.
+    #[cfg(unix)]
+    unsafe {
+        let inherited = libc::umask(0o777);
+        libc::umask(inherited | 0o077);
+    }
+
+    let _env_file = dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
+    #[cfg(unix)]
+    if let Some(path) = _env_file {
+        warn_if_shared(&path, "environment file");
+    }
     let config = Config::from_env().map_err(|error| error.to_string())?;
+    serve(config)
+}
+
+#[cfg(unix)]
+fn warn_if_shared(path: &std::path::Path, file: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(metadata) = path.metadata()
+        && metadata.is_file()
+        && metadata.permissions().mode() & 0o066 != 0
+    {
+        // Avoid logging the database URL, filesystem path or any secret values.
+        tracing::warn!(
+            file,
+            "Group or other users have read or write permissions. Review access and use mode 0600 for owner-only access."
+        );
+    }
+}
+
+#[tokio::main]
+async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let database = Database::connect(&config.database_url).await?;
+    #[cfg(unix)]
+    if let Ok(path) = database
+        .pool
+        .connect_options()
+        .get_filename()
+        .canonicalize()
+    {
+        warn_if_shared(&path, "SQLite database");
+        // SQLite can mirror the mode of a pre-existing database on its side files.
+        for (suffix, file) in [
+            ("-wal", "SQLite write-ahead log"),
+            ("-shm", "SQLite shared memory"),
+        ] {
+            let mut side_file = path.clone();
+            side_file.as_mut_os_string().push(suffix);
+            warn_if_shared(&side_file, file);
+        }
+    }
     let webauthn = webauthn::WebauthnService::new(
         &config.webauthn_rp_id,
         &config.webauthn_origin(),

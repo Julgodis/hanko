@@ -40,11 +40,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 hanko \
-    && useradd --system --uid 10001 --gid hanko --home-dir /data --create-home hanko
+    && useradd --system --uid 10001 --gid hanko --home-dir /data --no-create-home hanko \
+    && install -d -m 0700 -o hanko -g hanko /data
 WORKDIR /app
 COPY --from=rust-build /out/hanko /usr/local/bin/hanko
 COPY --from=web-build /app/web/dist ./web/dist
-RUN chown -R 10001:10001 /data
 ENV BIND_ADDRESS=0.0.0.0:38013 \
     DATABASE_URL=sqlite:///data/hanko.sqlite?mode=rwc \
     RUST_LOG=info

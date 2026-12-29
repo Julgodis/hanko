@@ -21,24 +21,50 @@ Hanko is a self-hosted identity provider written in Rust, with a React admin and
 
 ## Configure and run
 
+For a new Unix installation, create a private environment file and generate the two secrets in a private terminal. The commands below print both values once. If you are restoring an existing instance, retrieve its original master key.
+
 ```sh
-cp .env.example .env
-openssl rand -base64 32 # IDENTITY_MASTER_KEY
-openssl rand -hex 32    # BOOTSTRAP_TOKEN
+(
+  set -e
+  umask 077
+  if [ ! -e .env ]; then
+    install -m 600 .env.example .env
+    openssl rand -base64 32 # IDENTITY_MASTER_KEY
+    openssl rand -hex 32    # BOOTSTRAP_TOKEN
+  fi
+)
 ```
 
-Set those generated values in `.env`. Set `PUBLIC_ORIGIN` to the public URL, including any path prefix. Set `VITE_BASE_PATH` in `web/.env.production` to the same prefix with a trailing slash (`/` for a root deployment). Build the UI and start the server:
+Save the values in `.env` or a secret store that supplies the service environment. Set `PUBLIC_ORIGIN` to the public URL, including any path prefix. Set `VITE_BASE_PATH` in `web/.env.production` to the same prefix with a trailing slash (`/` for a root deployment). Build the UI and start the server.
 
 ```sh
 cd web && npm ci --ignore-scripts && npm run build && cd ..
 cargo run --locked
 ```
 
-Keep `IDENTITY_MASTER_KEY` stable and back it up with the SQLite database; it encrypts private signing keys. Keep the WebAuthn RP ID (defaults to the origin hostname) stable after passkeys are registered. If using a reverse proxy, set `TRUSTED_PROXY_ADDRESSES` to its exact peer IPs and prevent direct public access to the server.
+Open `PUBLIC_ORIGIN` and use the bootstrap token to create the first administrator and register a passkey. If interrupted, reopen the page and enter the token again to resume the sole unfinished administrator account and invalidate its earlier setup sessions. Bootstrap closes once a passkey is registered or another account exists. Remove `BOOTSTRAP_TOKEN` from the service configuration after setup.
 
-Hanko records the configured WebAuthn RP ID in the database and refuses to start if it changes later. On the first start after this migration, verify `WEBAUTHN_RP_ID` is the same value used when existing passkeys were created; the database cannot infer an earlier value. Back up the SQLite database and `IDENTITY_MASTER_KEY` together.
+For development, the default backend address is `http://localhost:3000`. Set `PUBLIC_ORIGIN=http://localhost:5173`, start the backend, then run `npm run dev` in `web`.
 
-Open `PUBLIC_ORIGIN` and use the bootstrap token to create the first administrator and register a passkey. If setup is interrupted before the first passkey is saved, reopen that page and enter the bootstrap token again. This resumes the sole unfinished administrator account and invalidates its previous setup sessions. Bootstrap is unavailable after a passkey is registered or another account exists. For development, the defaults use `http://localhost:3000`; run the backend there, set `PUBLIC_ORIGIN=http://localhost:5173`, then run `npm run dev` in `web`.
+## Deployment and recovery
+
+### File permissions
+
+On Unix, Hanko sets a private file-creation mask before opening SQLite. For a new installation, use mode `0600` for `.env` and the database, and `0700` for the data directory. The container creates `/data` for UID and GID `10001`. Existing mounts retain their own ownership and permissions.
+
+**When upgrading**, review the loaded `.env`, database, `-wal` and `-shm` files. Hanko warns about group or other read/write permissions and leaves existing files unchanged. SQLite can copy the permissions of an older database to newly created side files. Check the directory’s default ACL as well. If access needs tightening, stop the service first and preserve any required access for your backup process.
+
+### Backups and passkeys
+
+Keep `IDENTITY_MASTER_KEY` stable. It protects the private signing keys. Store a recovery copy in a secret store with separate access controls. Record the key identifier with the database snapshot.
+
+Use [SQLite’s online backup](https://www.sqlite.org/backup.html) for a live instance so the snapshot includes committed data still in the write-ahead log. Protect each snapshot and test recovery in isolation using the matching key. Verify the issuer, public signing keys and passkey sign-in before switching traffic.
+
+Keep `WEBAUTHN_RP_ID` stable after registering passkeys. It defaults to the public origin hostname. Hanko records the RP ID in SQLite and refuses subsequent changes. Before the first startup of an older database without that binding, verify the original RP ID because Hanko cannot infer it.
+
+### Reverse proxies
+
+Set `TRUSTED_PROXY_ADDRESSES` to the exact proxy peer IPs and restrict direct access to the backend. Omit query strings from access logs. Preserve Hanko’s security headers on UI pages and redirects, including `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Configure HSTS at the TLS terminator after verifying HTTPS for every service sharing that hostname. [HSTS covers all ports](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security).
 
 ## Features
 
@@ -64,7 +90,7 @@ Hanko prefers discoverable passkeys. If an account has an assigned username or e
 
 For any non-discoverable passkey, including one registered by an older Hanko version, select **Passkey not listed? Use account name** on the sign-in page. Enter the account's assigned username or email. This sends a credential allow-list for that account so the key can be used. Do not share a passkey export or private key to troubleshoot this.
 
-There are currently no independent recovery codes or administrator reset flow. Keep at least two independently stored passkeys and a tested backup of the database and master key. If every passkey becomes unusable and no session remains, restoring a backup alone will not make those passkeys usable.
+There are currently no independent recovery codes or administrator reset flow. Keep at least two independently stored passkeys and test the [recovery procedure](#deployment-and-recovery). If every passkey becomes unusable and no session remains, restoring a backup alone will not make those passkeys usable.
 
 ## Checking dependencies
 
@@ -86,8 +112,8 @@ Before every push or pull request update, run the CI checks locally:
 ```sh
 cargo fmt --all --check
 cargo check --locked
-cargo test --locked
 (cd web && npm ci --ignore-scripts && npm test && npm run typecheck && npm run build)
+cargo test --locked
 ```
 
 Browser regressions run with `cd web && npx playwright install chromium && npm run test:browser`. The suite starts an isolated in-memory Rust server and Vite on ports 38127 and 5179. It covers editor cancellation, invitation reloads, setup, concurrent sign-in tabs, and cross-origin discovery, PKCE token exchange, and userinfo using a virtual passkey. CI runs these browser checks, Rust regressions on stable and the minimum supported version, and the release web artifact upload/download for non-draft pull requests and releases.

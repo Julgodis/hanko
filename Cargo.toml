@@ -28,5 +28,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = { version = "=0.6.3", features = ["conditional-ui", "danger-allow-state-serialisation", "danger-credential-internals"] }
 subtle = "2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
